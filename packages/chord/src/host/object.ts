@@ -15,7 +15,7 @@
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { awaitWithContext, type Context } from "../context/index.ts";
 import type { Contract, ParamsOf } from "../contracts/index.ts";
-import { type ContractShape, NO_GRANTS } from "../contracts/internal.ts";
+import { type ContractShape, grantedAt, NO_GRANTS } from "../contracts/internal.ts";
 import { ChordError, type FailureCause, type Principal } from "../data/index.ts";
 import { asChordError, binds, invalid, type Provider, sameCause, stackless } from "../data/internal.ts";
 import { Documents, type DocumentsOwner, type KeyedSlot, type TransactionCancelled } from "../documents/internal.ts";
@@ -33,14 +33,16 @@ import { chordMetrics } from "../telemetry.ts";
 import { refusal } from "./adapted.ts";
 import { type AdmitSelf, type AdmittedValue, type Allowed, revoked, type Verdict } from "./admission.ts";
 import { Attempt, type PinnedKey, type Self } from "./attempt.ts";
+import type { ResolvedCached } from "./cached-member.ts";
 import type { Caller } from "./ctx.ts";
 import type { Dependency } from "./dependencies.ts";
 import type { AnyHost } from "./host.ts";
-import type { ListMemory } from "./list.ts";
+import type { ListMemory } from "./list-lifecycle.ts";
 import { impliedMembers, MemberDemand } from "./member-demand.ts";
 import type { MembersChange, ResolvedQuery, Unserved } from "./named-query.ts";
 import type { CloseFailed, NativeCloseReason } from "./native.ts";
 import { OPENING } from "./old-work.ts";
+import type { ResolvedOrdered } from "./ordered-member.ts";
 import { Readiness } from "./readiness.ts";
 import { type Ended, type Failed, LIVE, LOADING, type RefState } from "./ref-state.ts";
 import {
@@ -422,15 +424,21 @@ export class ChordObject implements Target {
 	}
 
 	/**
-	 * Whether its state members have values for a holder of `version`: once live (a local object stays live until it
-	 * ends), and while a restart's old attempt is open (its consumers check their version through `stateFor`); for a
-	 * version that has a member plain which the instance's has followed, once that member has its first outcome too
-	 * (ERNDL-1242: its holders are told then).
+	 * Whether its state members have values for a holder of `version` and `fingerprint` whose hold declared `declared`:
+	 * once live (a local object stays live until it ends), and while a restart's old attempt is open (its consumers
+	 * check their version through `stateFor`); for a version that has a member plain which the instance's has followed,
+	 * once that member has its first outcome too (ERNDL-1242: its holders are told then); and when the holder binds the
+	 * live instance at the object's own version and fingerprint, once each declared member has one too (ERNDL-1476,
+	 * design §7: elsewhere it binds as without a follow set).
 	 */
-	hydratedFor(version: number): boolean {
+	hydratedFor(version: number, fingerprint: string, declared: readonly string[]): boolean {
 		const instance = this.instance;
 		if (instance === undefined) return false;
-		return this.#extras?.demand?.hydratedFor(version, instance) ?? true;
+		const { contract } = this.served;
+		const promised =
+			this.#state.kind === "live" && version === contract.version && fingerprint === contract.fingerprint;
+		// A holder that declared members follows them (its lease): its demand exists.
+		return this.#extras?.demand?.hydratedFor(version, instance, promised ? declared : NO_ITEMS) ?? true;
 	}
 
 	/**
@@ -443,6 +451,17 @@ export class ChordObject implements Target {
 			return LIVE;
 		}
 		return this.state;
+	}
+
+	/**
+	 * The served type whose instance a holder of `version` and `fingerprint` binds (the `binds` rule, version and
+	 * fingerprint): a restart's open old attempt's while it serves them (`oldServes`: `stateFor` shows them live, its
+	 * `instance` is that attempt), else the object's own when its provider binds them (its live attempt's, or its next
+	 * one's); `undefined` when neither does (such a holder leaves unfit).
+	 */
+	bindingServed(version: number, fingerprint: string): Served | undefined {
+		if (this.oldServes(version, fingerprint)) return this.openOldAttempt!.served;
+		return binds(this.served.provider, version, fingerprint) ? this.served : undefined;
 	}
 
 	/** Whether a restart's open old attempt binds `version` and `fingerprint`: its consumers of that version may use it. */
@@ -541,6 +560,16 @@ export class ChordObject implements Target {
 	 */
 	get granted(): ReadonlySet<string> {
 		return this.#granted;
+	}
+
+	/**
+	 * `granted` as a binding of `version` has it: older versions' names through the history of the instance shown (the
+	 * attempt that granted it, live or a restart's open old one), which binds `version` whenever a binding is live; no
+	 * contract of its own is kept, so a retired one goes with its attempt.
+	 */
+	grantedFor(version: number): ReadonlySet<string> {
+		const attempt = this.instance;
+		return attempt === undefined ? this.#granted : grantedAt(attempt.served.contract, version, this.#granted);
 	}
 
 	/** The live object's state members, as Chord follows them. */
@@ -696,9 +725,9 @@ export class ChordObject implements Target {
 		return this.#state.kind === "live" ? this.#state.attempt : this.openOldAttempt;
 	}
 
-	/** The live instance's state member `member` as a consumer of `version` follows it (a hold over a link). */
-	liveMember(member: string, version: number): DeriveSource {
-		return this.#live().memberAt(member, version);
+	/** A holder's hydration holds for the instance shown (`instance`). */
+	get hydrationScope(): Attempt | undefined {
+		return this.instance;
 	}
 
 	/** How a consumer of `version` reads keyed member `member`'s documents: mapped back when older (`undefined`: as they are). */
@@ -799,6 +828,30 @@ export class ChordObject implements Target {
 		return serving.kind === "loading" || serving.kind === "failed"
 			? serving
 			: serving.attempt.resolveQuery(member, name);
+	}
+
+	/**
+	 * Where ordered member `member` stands for a consumer of `contract` (ERNDL-1317): the serving instance's source,
+	 * loading or failed by this object's state (as `resolveQuery`).
+	 */
+	resolveOrdered(member: string, contract: Contract): ResolvedOrdered {
+		if (this.#state.kind === "activating" && !this.oldServes(contract.version, contract.fingerprint)) {
+			return { kind: "loading", error: this.#notLiveYet() };
+		}
+		const serving = this.#serving();
+		return serving.kind === "loading" || serving.kind === "failed" ? serving : serving.attempt.resolveOrdered(member);
+	}
+
+	/**
+	 * Where `cached` member `member` stands for a consumer of `contract` (ERNDL-1354): the serving instance's caches,
+	 * loading or failed by this object's state (as `resolveQuery`).
+	 */
+	resolveCached(member: string, contract: Contract): ResolvedCached {
+		if (this.#state.kind === "activating" && !this.oldServes(contract.version, contract.fingerprint)) {
+			return { kind: "loading", error: this.#notLiveYet() };
+		}
+		const serving = this.#serving();
+		return serving.kind === "loading" || serving.kind === "failed" ? serving : serving.attempt.resolveCached(member);
 	}
 
 	/** Pins `key` of keyed member `member` on the live instance, as a consumer of `version` reads it (`Attempt.pinKey`). */

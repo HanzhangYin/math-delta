@@ -82,7 +82,6 @@ describe("the kind", () => {
 		await eventually(
 			() => stored(notebook),
 			(rows) => rows.length === 0,
-			2000,
 		);
 		// The things plugin runs a delete again after a failure or a restart: a second run finds nothing and succeeds.
 		const hook = (await n.host.registry(ThingHooks, context)).value.get(NotesKind.name)?.value.delete;
@@ -99,7 +98,7 @@ describe("who may do what in a notebook", () => {
 		const s1 = await n.workspace("s1");
 		const ann = await n.person("Ann", s1);
 		const notebook = await n.thingIn(s1);
-		const writes = [...NOTES_WRITES].sort();
+		const writes = [...NOTES_WRITES, "write"].sort();
 		assert.deepEqual(await n.granted(ann, s1, notebook), writes);
 		assert.deepEqual(await n.granted(AGENT, s1, notebook), writes);
 		await refused(n.granted({ kind: "worker", session: "s2" }, s1, notebook));
@@ -137,7 +136,10 @@ describe("who may do what in a notebook", () => {
 		await n.things.setOwner({ person: id, owner: true }, context);
 		const notebook = await n.thingIn(n.pi);
 		await n.tick(n.pi, notebook, { kind: "everyone" }, "write", false);
-		assert.deepEqual(await n.granted({ kind: "person", id, name: "Olga" }, n.pi, notebook), [...NOTES_WRITES].sort());
+		assert.deepEqual(
+			await n.granted({ kind: "person", id, name: "Olga" }, n.pi, notebook),
+			[...NOTES_WRITES, "write"].sort(),
+		);
 	});
 
 	it("follows the grants live, on the same hold: Write withheld leaves a reader, removed from Pi denied", async () => {
@@ -434,7 +436,6 @@ describe("a notebook's order", () => {
 		await eventually(
 			async () => (await store.settings.of.page({ notebook }, 1, context)).items,
 			(rows) => rows.length === 0,
-			2000,
 		);
 		const other = await n.thingIn(n.pi);
 		assert.equal(await n.holding(ann, n.pi, other, async (notes) => notes.order.value), "newest");
@@ -461,7 +462,7 @@ describe("a notebook's order", () => {
 		try {
 			await started.promise;
 			await n.things.unlink({ workspace: n.pi, thing: notebook }, context);
-			await eventually(stored, (rows) => rows.length === 0, 2000);
+			await eventually(stored, (rows) => rows.length === 0);
 		} finally {
 			resume.resolve();
 		}

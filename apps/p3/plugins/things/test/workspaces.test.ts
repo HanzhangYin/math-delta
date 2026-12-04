@@ -825,7 +825,6 @@ describe("reloads, failures and caches", () => {
 		await eventually(
 			() => SESSION.gone,
 			(gone) => gone.includes(robot),
-			5000,
 		);
 		await eventually(
 			() => w.rows("gone").length,
@@ -992,7 +991,6 @@ describe("round 1: Astra's cases", () => {
 		await eventually(
 			() => SESSION.gone,
 			(seen) => seen.includes(robot),
-			2500,
 		);
 	});
 	it("an unavailable leaf cannot acquire a child", async () => {
@@ -1208,7 +1206,7 @@ describe("round 1: Opus's cases and the decisions", () => {
 				ref.setTick!({ thing: comic, party: party(kim), tick: "moderate", gives: true }, actx),
 			);
 			await until(held.state, () => held.notes !== undefined, within("Kim's history", context));
-			assert.ok(held.moderate);
+			assert.ok(held.doModerate);
 		});
 	});
 });

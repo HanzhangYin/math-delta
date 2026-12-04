@@ -14,7 +14,6 @@ import {
 	bool,
 	callerKey,
 	deny,
-	grantable,
 	listOf,
 	lit,
 	method,
@@ -138,6 +137,21 @@ export function callerKeyOf(caller: Caller): string {
 	}
 }
 
+/** The server as a caller. */
+export const SERVER_CALLER: Caller = { kind: "server" };
+
+/** Who `principal` is as a caller: a person, a session's agent (its worker), the server. */
+export function callerOf(principal: P3Principal): Caller {
+	switch (principal.kind) {
+		case "person":
+			return { kind: "person", person: principal.id };
+		case "worker":
+			return { kind: "agent", session: principal.session };
+		case "server":
+			return SERVER_CALLER;
+	}
+}
+
 /** The admission data of every thing's object besides `granted`: who calls. */
 export const ThingAdmission = obj({ caller: Caller });
 
@@ -231,14 +245,15 @@ export const Group = remote("things.group", {
 	methods: {
 		/** The next page of `members`. */
 		more: method(),
-		addMember: grantable(method(obj({ person: str() }))),
+		addMember: method(obj({ person: str() })),
 		/** Takes the person out of the group: every row but a provider's and a share's (theirs to rewrite). */
-		removeMember: grantable(method(obj({ person: str() }))),
-		rename: grantable(method(obj({ name: str({ min: 1, max: 200 }) }))),
-		setManagers: grantable(method(obj({ parties: arr(Party) }))),
+		removeMember: method(obj({ person: str() })),
+		rename: method(obj({ name: str({ min: 1, max: 200 }) })),
+		setManagers: method(obj({ parties: arr(Party) })),
 		/** Removes the group (`ThingsStore.removeGroup`); the call ends with the object, denied once the group is gone. */
-		remove: grantable(method()),
+		remove: method(),
 	},
+	ticks: { manage: { gives: ["addMember", "removeMember", "rename", "setManagers", "remove"] } },
 });
 
 /**

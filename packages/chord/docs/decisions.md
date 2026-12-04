@@ -1187,6 +1187,7 @@ validation and copies the v2 kernel added around Delta.
   reading: 23.4 MiB, RSS +121 MB in 15 s). IPC `send()` returns false from about 64 KB yet 623k sends cost +1,035 MB;
   its callback acknowledges the write, not the handler. Rules:
   - At most K=2 unacked `bound`/`state` messages per link; the consumer sends a small `ack` after applying each one.
+    (**Superseded in part** by "Answers go past the window": a hold's first `bound` goes past K, counted.)
   - Ops queued meanwhile are merged per hold; a snapshot replaces them only when the merged ops exceed the member's
     value size (2,000 appends: 46,024 B one by one, 26,021 B merged, 8,035 B as a snapshot; but a member with 500 KB
     of history would cost 508,035 B as a snapshot).
@@ -1430,8 +1431,10 @@ validation and copies the v2 kernel added around Delta.
   the next code point after its last (portable); `substr` offsets count code points; a SQLite file must use the UTF-8
   encoding (checked at open). The guide states the rule: store order differs from JS `sort()` only for U+E000-U+FFFF
   against characters above U+FFFF; sort store text with `compareText`, page with the store's cursors, use `prefix()`,
-  cut strings with `[...s].slice()` or `toWellFormed()`. Durable's strings in `StoreStorage` (`requestId`, kinds) keep
-  Durable's JSON encoding in indexed columns, so Durable stays lossless. Rejected: CESU-8 in `TEXT` (a read path of
+  cut strings with `[...s].slice()` or `toWellFormed()`. Durable's strings in `StoreStorage` (request IDs, kinds, document keys) are
+  plain text too (**superseded in part**, 2026-12-01, PR #12682; until then they kept Durable's JSON encoding): Durable
+  replaces a document key's lone surrogates where the key comes in, and refuses NUL, an empty request ID or key, and a
+  kind or request ID that is not well-formed. Rejected: CESU-8 in `TEXT` (a read path of
   special cases on best-effort SQLite behaviour; Postgres refuses it), CESU-8 in a BLOB, keeping W8.
 - **Slice 6 is split (owner, 2026-10-26):** 6a, the store with Chord's persisted documents and tables (backends,
   tables, query runner, writes, commit queue, outbox, documents engine, index definitions, migrations, export and
@@ -1653,8 +1656,8 @@ validation and copies the v2 kernel added around Delta.
   `defineTable`s, writes them with `put` (Durable replaces complete records), and reads them with the store's queries;
   the outbox, export, import, the applier and later `evolveTable` versions handle them as every table. The partial
   head index becomes a table `entry_heads` (one row per entry with a head; build, 2026-10-27, faster than an index on
-  `(conversation_id, has_head, id)`); indexed strings that must stay lossless keep
-  Durable's JSON encoding.
+  `(conversation_id, has_head, id)`); indexed strings are plain text (**superseded in
+  part**, 2026-12-01, PR #12682: they kept Durable's JSON encoding until then).
 - **Slice 6b D3: one id counter per store (owner, 2026-10-27: "a"):** the store's counter (`next_document_id`, renamed
   `next_id`; the archive manifest's `nextDocumentId` becomes `nextId`) numbers every id in the store: Durable's
   `mintId` (conversations, entries, tasks, submissions, documents) takes from it in memory, explicit ids in Durable's
@@ -4132,6 +4135,161 @@ From `research/chord-on-durable-objects.md`, adopted for the Chord v2 kernel bec
   route recording stop requests on unheld addresses (more route state for a case the unheld stop's own turn answers);
   the route owning the suspension with `recover` and the lift rule (taken), not a starter's flag that cannot see route
   changes.
+- **A base change answers restart needed (ERNDL-1294; Mario, 2026-11-29, D129, reversing p3's decision 139's
+  rebuild; main session's D130):** the problem: an app records the code its processes run (the server's own code, the
+  page's and the terminal's base bundles, each worker kind's base) and an edit of any of it needs those processes to
+  run the new code. Decision 139 had an apply rebuild the client bases (pages reload) and the worker bases (workers
+  restart) without a server restart. But a change of the app's versioned API touches all three bases and needs the
+  restart anyway; a page-only or worker-only base change happens only in a source checkout (an installed release
+  changes by an upgrade, which restarts); and a server restart already restarts the workers (they resume through
+  Durable) and reloads the pages (they see a new base hash). The live rebuild (candidates, their lifetimes, concurrent
+  rollouts) was where every review round found races. The rule: any base change sets `base` and an apply answers
+  "restart needed" with the files; nothing is rebuilt or restarted live. `Plugins.changedBase(context)` names them (a
+  recorded file whose bytes differ from what a running base read, or that is gone, and a source file new in a base
+  directory, after the comparisons under way: an edit just before the apply counts); the app kit's `applyChanges`
+  answers `RolloutResult & { restartNeeded }`. A base that did not build at the start is recorded as never built, so
+  `base` stays set until a restart (the fix of its file is applied by the restart that builds it). A new source file in
+  a base directory belongs to the start's inventory: a base bundle reading it does not clear it. A file a base read and
+  a plugin uses marks both (p4's API re-exports plugin files). A root under `node_modules` (an installed app's
+  plugins) and a plugin it links are never watched. Base builds and scans run in the base child, one per request,
+  killed at their context's abort; "no answer" is decided at the child's `close`, after the IPC channel drained. The
+  surfaces take a context and a `close()`, and the kit ends the context they and its scan run in before the HTTP drain
+  (a request waiting on a stalled first build answers 503 at once). With the rebuild gone, what it would have needed and
+  stays useful also landed: the scripts objects' state is tagged (`{ kind: "building" } | { kind: "built", set }`,
+  contract version 2; it was a set with an empty `base`) and the surface's local object follows the build's state
+  (`self.follow`), so nothing is pushed and a client that holds it during the build gets the first set (a failed push
+  left it on its old code until the next apply); a plugin's published files are encoded once and shared by the sets
+  kept. Rejected: rebuilding client and worker bases on apply (above); a `PluginsState` list of bases to rebuild.
+  **Every save before an apply counts** (main session, D136 and D172, from review rounds 2 and 4): the answer, and an
+  apply's dirty set, came from the watcher's delivered events, so a save completed just before the apply (its event
+  still queued, or lost, or a failed watch) was missed until the next one, on the plugin side as on the base side.
+  Options: (A) wait one libuv poll phase before reading the marks (exact only where the OS queues events in the write,
+  Linux; lost events stay lost); (B) a stat sweep: a fingerprint (inode, size, timestamps) per tracked path, stat at
+  each apply, a file read only when its stats moved or lie within a racy window of the fingerprint (git's "racily clean"
+  rule; about 3.3 µs per path); (C) no timestamps: each apply reads and hashes every tracked file and compares its bytes
+  with each reader's hash (about 23 µs per file). (B) was built first and four review rounds found bugs in its timestamp
+  logic (the racy window's bounds, a stamp taken at registration but read at the build's start, stamps committed before
+  their marks, a revert never cleared, unverified entries committed); each fix added state. Taken: (C) (D172): correct
+  by construction and less code; an apply is a person's action that already builds (3 to 100 ms per plugin), and its
+  cost is stated (the page's 251 base files and 20 plugins about 9 ms with their discovery again, 3,000 files about 62
+  ms; `benchmarks.md`). Reversible to (B) should that cost matter. What is tracked: each file a build used (with each
+  reader's hash: every facet that read it; a discovery's `package.json` with the hash of the bytes discovery parsed),
+  the recorded base files (each record's hash), and the directories of the watched trees with their entries (a link
+  entry's own inode) and their own inode; nothing under `node_modules` (a build records no package file, a base record
+  drops them; a dependency changes by an install). A file is forgotten with its last reader, a directory with its last
+  hold. One sweep serves an apply and its base answer (`Plugins.apply` answers `restartNeeded`); `changedBase` alone
+  sweeps the base paths. With it (round 2): `changedBase` rejects an already aborted caller at once; a comparison reads
+  without blocking, so a pipe put where a file was never holds it (it differs), and a wait for comparisons ends at the
+  close, so an apply settles with the kit's close; an apply whose rollout ran answers whatever its caller does; the
+  kit's `applyChanges` waits for `baseWatched` (bounded by its context and the close), so no answer is given before the
+  start recorded its own code.
+  **The sweep's own mechanics** (main session, D154 and D172, from review rounds 3 and 4): a file is marked when its
+  bytes differ from any reader's hash (fields for one reader, a map from two); a reader's next build replaces only its
+  own hash. Each path is read once per sweep: a recorded base file's read is its comparison (in order with the
+  comparisons events start), deciding both ways (a revert clears) and checked against the plugins reading it too.
+  A directory's listing becomes the remembered one only after its changes were marked (an aborted or closed sweep
+  consumes nothing); a directory is listed once when it starts being tracked. Reads go through one limiter per
+  watcher, at most 8 descriptors at once (libuv's threadpool runs 4 reads at once by default: more adds no
+  throughput, only descriptors; every path is still read); a read waiting for a descriptor when its context or the
+  watcher ends is dropped. A file is opened without blocking and checked to be a regular file on the descriptor;
+  nothing there or something that cannot be what ran differs; no descriptor free is no answer: its marks stay, it is
+  read again by the next sweep (a new base file too, kept until a read answers) or event, and every such path of a
+  sweep goes into one `compare_failed` report. An installed root's plugins are not tracked (D26 at admission, as for
+  watches); a tree's own directory stays tracked while missing. The close ends a sweep, an apply closed before its
+  rollout runs no step, a build ending after the close registers nothing, everything tracked goes and a closed
+  watcher answers what it knew without reading.
+  **What a sweep tracks** (main session, D179, from review round 5): the read-all sweep was right for the files it
+  tracked; the gaps were in which paths it tracked. (1) A directory new to the watcher was listed synchronously twice:
+  once to find its files to compare, once to track it, so a file saved between the two was in its listing and never
+  compared, and a listing that failed left it untracked under a committed parent. Options: (a) observe, then commit:
+  the sweep lists every directory new to it through the limiter in the same sweep, recursively, compares the files
+  those listings show, and tracks each directory with that listing together with the marks; one it finds no
+  descriptor for is tracked "unlisted" (a directory state beside missing and listed), reported in the sweep's one
+  report and listed by the next sweep; (b) track new directories unlisted and let the next sweep list them. Taken: (a);
+  (b) would leave a save completed before the apply unanswered by it. The start and the event path keep their
+  synchronous walk (best effort; the sweep is the contract), a listing failure there tracking the directory unlisted.
+  (2) Discovery reads `package.json` files it does not return as plugins (a package's `chord.plugins`, an invalid one);
+  their changes went unseen. Taken: `Discovery.manifests`, every `package.json` read with the hash of the bytes read and
+  its root (replacing `Plugin.manifest`), all held as the manifest reader; a change asks for discovery again. With
+  them: every sweep compares the additions too (one removed again is no longer new); nothing under `node_modules` or
+  `.git` is tracked or read, by path (a plugin linked into `node_modules`, base paths given there) as well as by root;
+  a discovery ending after the close holds nothing; a source file in a base directory a plugin reads is read once, by
+  its comparison; a directory's identity is its inode and birth time (an inode reused at once by a directory made again
+  is another directory); files are hashed in 64 KiB steps, so a large asset never holds the event loop for its whole
+  hash.
+  **Further structural cases** (main session, from review round 6): a listing records its entries' kind, so a file
+  replaced by a directory of the same name is a changed entry and its new subtree is listed; a directory is never
+  listed through a link (a link where a tracked directory was is that directory gone, its subtree unwatched); a
+  directory gone before the sweep could list it is left out of its parent's committed listing (option (b), taken over a
+  tombstone held for it: nothing is kept, and one made there later is new); a change of any held `package.json` that is
+  not a plugin's own asks for discovery, also one a root links to outside it; a listing starts no step once its context
+  ended; a tree's own hold of a directory keeps what another tree's walk saw of it.
+  **From review round 7** (main session, D184, D185): option (b) whenever the two observations disagree, for a tracked
+  child as for a new one (its own listing finds it gone while its parent's names it as a directory; a file or link of
+  that name stays an entry); omissions indexed by parent. A positive short read is no end of file (a read may return
+  fewer bytes than asked): a read ends at a read of nothing, or at a short read once the bytes read reach the size
+  `fstat` gave (a small file stays one read). A `package.json` discovery looked for in vain where a root's link leads
+  outside the root, or where such a link leads to nothing, is a `ManifestRead` of kind missing (D185: the union `read |
+  missing`), held as absent while a link names it, so its coming back asks for discovery; inside a root the root's
+  listing already sees it come (**superseded by D191** below). A path two roots reach is the earlier root's (as plugins
+  are), so an installed root's duplicate neither holds nor drops it. A read admitted after its context ended starts
+  nothing.
+  **Every build discovers again in full** (main session, D191, from review round 8; supersedes D179 (2) and D185): the
+  problem: tracking what discovery read (manifests held as readers, missing manifests held as absent, link identity for
+  a root's links) found a third round of layouts it missed (a link retargeted with its inode reused, a linked package's
+  listed folder or a checkout restored), as the stat sweep had before D172. Options: (A) more holds, one per layout
+  discovery supports (a listed folder's missing manifest, a dangling target's directory), each with a release rule; (B)
+  as D172 did for files, run discovery again in full at every build over the roots but the installed ones (listed once,
+  D26: an installed root changes by an upgrade, which restarts) and take its result. Measured through `heavy.sh bench`:
+  about 2 ms for p3's plugin root (19 plugins), 4 ms for p2's built-in root (48), 8 ms for 100 plugins (comparing two
+  results 0.01-0.07 ms). Taken: (B): whatever discovery would find, a build finds, for any layout;
+  `Discovery.manifests`, `ManifestRead`, the watcher's manifest and missing-manifest holds go, `Plugin.manifest` (the
+  hash of the `package.json` bytes parsed) comes back so a discovery that finds other bytes asks for an install. A link
+  entry in a listing keeps an identity, its target (`readlink`), because a link inside a plugin or base tree can be
+  retargeted while a build recorded its target (esbuild resolves links): its inode is reused when a link is unlinked and
+  made again. A consequence: two roots linking one target whose installed root came first and found it dangling keep
+  that listing; the target appearing later is the other root's.
+  **Discovery follows the sweep's rules; installed is the app's flag** (main session, D207, and Mario, D210, from review
+  round 9): the problem: discovery run at every build had none of the sweep's rules. A transient EMFILE at a
+  `package.json` read made a healthy plugin an invalid one and the apply shipped its removal (or an installed root's
+  first listing was kept incomplete); its calls bypassed the watcher's limiter and went on after the close; a plugin
+  another root won with the same files kept its old root and requiredness (the build's criterion compared files only);
+  a directory plugin replaced by a single-file one kept an install mark nothing could clear; and "installed" was decided
+  twice, from the path as given (discovery) and from the real path (the watcher). Taken: (1) a call that finds no
+  descriptor (EMFILE, ENFILE on a listing, stat, real path or read) is no answer: the root it was listing keeps its last
+  complete listing whole and its path is reported once (`compare_failed`), and the `set` mark stays until a discovery
+  reads every root (review round 10: the change it stands for may be in that root); without one yet the discovery fails
+  and the next use tries again; an installed root's listing is kept only when complete; a facet file gone since a kept
+  listing fails its build. Rejected: keeping per package (a root's listing is discovery's unit). (2) `samePlugin` (root,
+  requiredness, directory, layout, facet files) replaces `sameFiles` in the build's criterion and the watcher's marks: a
+  plugin another root wins is built again with its new record; what its facets hold follows its root. Rejected:
+  re-registering without a build (the import rules depend on the root). (3) Install marks only between two directory
+  layouts; a plugin that became a single file loses its mark. (4) Every discovery call takes a descriptor of the
+  watcher's limiter (`ContentReads.perform`) under the build's context and the component's close: no call starts after
+  it, and the caller's wait ends at once. Public `discoverPlugins` calls `node:fs` directly and rejects with Node's
+  error. First uses at once share one first discovery; the watcher keys the plugins by name. (5) D207's "installed by
+  real path" was withdrawn by Mario (D210): no app has a plugin root under `node_modules` (development lists
+  `apps/p4/plugins` and the user's root, the packaged app its shipped `plugins/` and the user's), and `node_modules`
+  appears only inside a plugin, as its dependencies, which the watcher skips. So a root is installed only when the app
+  marks it (`{ path, installed: true }`), with no inference from any path: an installed root is listed once, never
+  watched and never read at an apply, and every other root is source. Installed is the app's flag; the packaged app
+  (ERNDL-732 Desktop app, installer and code signing) passes it for its shipped root. The kit takes it on its built-in
+  root (`AppOptions.root`), and p3's start passes it for its release (installed by npm).
+
+- **The plugins state names the changed base files (ERNDL-1315; main session, 2026-11-30, D222, D225 and D226 of the
+  p4 rework's decision log):** the problem: p4's owner page shows "restart needed" with the changed base files live
+  (its Plugins tab and chip, ERNDL-1312), but `PluginsState.base` was a flag, and the files came only from
+  `changedBase(context)`, which sweeps every tracked base path per call (about 21 µs per file): a page following the
+  marks would show a bare flag or sweep on every notification. The rule: `base` is the list of the files the
+  watcher's comparisons found differing or new (in order, each once, empty when none), exactly what `changedBase`
+  answers after its wait, without the sweep. It is kept from the comparisons events, recordings and sweeps start, so
+  following it reads nothing; a revert whose event was lost stays named until the next sweep. It is one array, kept
+  until a comparison makes a file enter or leave the list, and `changedBase` answers the same array: a change of plugin
+  marks only publishes marks with the same `base`, and a comparison that leaves the list as it was publishes nothing,
+  also one that changes only why a file is named (review round 1: a file new in a base directory that a record also
+  names, gaining or losing the second reason, dropped the array and republished the same list). Rejected:
+  the flag with `changedBase` on each notification (a sweep per look); `Plugins.runs(host)` and a followable discovery
+  beside it (briefly added by D224, withdrawn by D225: the owner page needs neither).
 
 - **A facade re-exposes a reference's named queries (ERNDL-1290; main session, 2026-11-29, D32 and D102 of the p4
   decision log; replaces slice 14's "a `queries` member cannot be re-exposed"):** the problem: a narrow read-only view
@@ -4255,6 +4413,42 @@ From `research/chord-on-durable-objects.md`, adopted for the Chord v2 kernel bec
   bounding only the rollout's wait (the start runs on unbounded and the entry fails while the start may still succeed);
   a second timer of its own for the hook (a new number for one start).
 
+- **Ticks replace grantable members and flags (Mario, 2026-11-29, D149; ERNDL-1304; supersedes the marker and flag
+  parts of "Grantable members and flags replace variants" and the flag part of "Flag labels are messages"):** a remote
+  contract says who may do what in one vocabulary, `ticks: { name: { label?, gives? } }`, where a tick gives members
+  and other ticks, or nothing (a right of its own, what a flag was). Problem: the things layer declared ticks above
+  Chord and generated `grantable(...)` marks and flags from them, with a second version (`ticksVersion`,
+  `migrateTicks`) because grant rows name ticks and ticks were not part of the contract; the access shape lived in two
+  vocabularies. Now a member some tick gives is there for a caller only if a granted tick gives it (closure over
+  tick-to-tick gives; cycles refused), a member no tick gives is plain; `allow({ granted })` names ticks only (a
+  member's name breaks the attempt); `granted` is the closure's ticks and the members they give, so `granted.has(tick)`
+  and `granted.has(member)` both read (p2's and p3's member checks keep working); labels are messages, optional in
+  Chord. The normal form is `{ kind: "remote", params, members, ticks }` (`ticks` sorted, each `{ name, gives }` with
+  `gives` sorted; labels out); `NORMAL_FORM_VERSION` stays 2 (slice 15's reasoning). A name is a member or a tick across
+  the whole history (D153 Q5): an older version's grant list holds both, read by name. `ticksOf(contract)` lists the
+  current ticks (the things layer's Who may table reads labels from the contract). Admission compares decisions by the
+  closure (D153 Q8), as bits of per-tick closure masks for up to 60 ticks; one granted set per version and closure,
+  weakly kept. The types read `gives` exactly (D183, ERNDL-1304 round 2-3): absent, `undefined` or a literal tuple of
+  single names, never an optional, widened or union one, which could give other members at runtime than the builders
+  the types would demand. Rejected: keeping `grantable`/`flags` beside ticks (two ways), a separate tick version.
+
+- **Ticks across versions (main session, 2026-11-29, D153; ERNDL-1304):** `evolve` gains `addTick`, `removeTick`,
+  `renameTick`, `changeTick` and `splitTick` (targets declared in the edit, new names only, at least two), composing in
+  order with the member edits (Q3: rejected, one edit per tick per version); removing a member or tick drops it from
+  every `gives`, a rename or split rewrites references (Q7). Whether a member is given never changes across a history,
+  also through removal and re-add (Q2, slice 15's rule: an older consumer's type says which members are always there);
+  moving a member between ticks is fine. `tickMapping(contract, from)` maps an older version's tick names to the
+  current ones (rename, split targets, `[]` when removed; `undefined` for a version the history lacks, Q6), composed
+  from each version's step (`tickStep`) on first use and kept per history (round 3: building a history composes
+  nothing; a version that changed no tick name shares the next one's map), for stored grant rows (decision 125's data). An older consumer's `granted`
+  (Q1) is computed by the provider: its version's ticks whose images are all granted (renames read back, a split
+  collapses only when every target is granted, removed ticks never), plus its version's given members by name under
+  the current grant; the wire's `bound.granted` indexes into the version's sorted ticks and given members, so the
+  consumer expands nothing and both ends hold the same names. Rejected: indexes into ticks only with the consumer
+  expanding its own version's ticks: after a `changeTick` that moved a member under another tick it would claim a
+  member the current grant withholds (a leak, or a protocol error at the snapshot); a conservative back-mapping instead
+  withholds whole ticks. `PROTOCOL_VERSION` 4 (D181: what an index means changed; 1242's 3 was deployed).
+
 ## Still valid from `target-design.md`
 
 Documents and the store (async `tx.draft`, keys, tags, eviction, Durable's transaction rule), job sandwich, routines
@@ -4291,7 +4485,8 @@ Everything else from earlier lists is decided (see the entries above and `packag
   doubled the server's list runs, received 296 KB and grew a 1,049-row unread list over 1,000 notes).
 - **The marks:** `listOf(Row)` (a list member, `{ rows, moreAfter }`) and `whileFollowed(schema)` mark a state member
   followed; both are classes like `grantable(...)`'s (schemas stay JSON Schema), allowed on state members of both kinds
-  and inside `grantable(...)`, refused elsewhere; the version lists them (`VersionData.followed`), the normal form's
+  and inside `grantable(...)` (since "Ticks replace grantable members and flags": on a member a tick gives), refused
+  elsewhere; the version lists them (`VersionData.followed`), the normal form's
   node says `followed: true`. A member becoming followed or plain is an evolve edit (no new base: following has no
   refusal per version, the provider reads the consumer's version from the hold). The list rule: a plain member reaches
   no list and no followed member, neither its own `self.list` value nor a reference's followed member (checked at activation and at
@@ -4349,3 +4544,334 @@ Everything else from earlier lists is decided (see the entries above and `packag
 - **The owner's own `self.query` pauses (D134):** in a version with followed members it loads at the reader step only
   when something follows it, and then reads only while something does. Admission readers run for their decision's
   life (a decision always runs).
+
+## Lists over an ordered source (ERNDL-1317, 2026-11-30; the main session's D231 and D232 for the owner)
+
+- **The problem:** p4's lists (things here or above, the management listing, children, roots, people) come from the
+  things layer's access index, in memory. Chord's lists paged only named SQL queries. Paging SQL over the index's
+  visible ids restarts every window at each change of the visible set (x-lists' bench, `/tmp/rework/lists-q1`: a
+  screen with 150 loaded rows back to 50 after one grant, 30 SQL restarts for 30 screens); a second implementation of
+  lists in the index would copy every rule of design §11. Rejected both (D231; owner: "a and b would mean we query
+  sql again and the in memory shit is for nothing").
+- **An own member kind (D232 1):** `ordered(Row, { key, order, direction })`, local only, as `queries`; its
+  implementation is `self.ordered(attach)`, a reference's member a handle only `self.list` reads. Rejected: a
+  followed state member with order metadata, which would have reused 1242's reference members, but those pass frames
+  on at delivery, where a list changing its value can deliver a derive twice in one batch; a list takes a source's
+  change in the commit's adopt phase.
+- **The ops (D232 2):** the provider tells changes as Chord ops on the whole array; top-level splices in ascending
+  order are the cheap path, any other op takes the window's rows whole from the new value (correct, O(window)).
+  `sortedSplices` makes those ops for a provider that recomputes whole and puts equal rows back as the old objects in
+  the handed-over new array. Rejected: provider in-row ops as the cheap path (an index across a sequence of ops needs
+  the arrays between them), and returning a copy of the array (a second O(n) array per change).
+- **The order (D232 3):** as a query's: the declared fields, then the key fields not among them (total), one
+  direction; strings by UTF-16 code unit, `false` before `true`; `compare` on the declaration for providers.
+- **Failures (D232 4):** a failed call fails the lists with their last rows until the next value; an attachment that
+  fails is reported `follow_failed` once per episode and attached again after follow-over's backoff (no new numbers);
+  the object stays live. Rejected: failing the provider `transient`, as a plain `self.follow`.
+- **Restarts (D232 5):** a provider's successor attaches when the lists move to it after it went live; no
+  object-level pre-attach as followed members have. The lists keep their rows meanwhile; a `more` asked then is the
+  successor's.
+- **Limits (D232 6):** a facade re-exposing an ordered member and a list over the object's own source are refused at
+  declaration; `evolve` and `accepts` edits for ordered members are deferred with the `queries` members' ([ERNDL-1318
+  Chord: evolve and accepts edits for ordered and queries members](https://linear.app/earendil/issue/ERNDL-1318);
+  nothing depends on them: p4's sources change in place until its first deploy).
+- **`bool` index columns (D231, D232 7):** table and column-set indexes take non-`opt` `bool()` columns; keys and
+  `orderBy` stay `str()`/`int()`.
+- **The reader generalized:** `query-reader.ts`'s `Reader` reads a `Given<T>` (a named query with its arguments, or an
+  ordered member), so both kinds of list share one lifecycle; `list-ops.ts` holds the splice ops both lists send;
+  `ListRequests`' `ReadKey` and the object's kept end are tagged by the read's kind.
+- **Review round 1 (D241):** both lists share one lifecycle piece (`ListLifecycle`, in `list-lifecycle.ts` since review
+  round 2: requests, kept end, the gap, failure, retirement, pause, the attempt's end, `more`'s wait), each keeping its
+  windows and its `ask`; a lifecycle fix is made once (D3, D96, D125 each touched these bodies). Staging refuses a
+  facade re-exposing an ordered member as the member check does. What a list reads is named when the member resolves
+  (the reference bound), not at the factory. A source reads a change's ops once (`ascendingSplices`) and each window
+  walks the splices only until the first past it; requests carried to a window's first value are read with one copy; a
+  kept end is the window's end before its first value. A failed call before the attachment resolved fails the member of
+  an attachment that stays; the attachment lets go of that call once resolved; a deferred attach starts only with a
+  window still open; a list lets go of a retired source's window at once (the gap keeps its value, end and requests; a
+  pause ends the gap). The own-source refusal (6c) stays a runtime check (declaration policy): two brands would need
+  local references to map ordered members apart from `Implementation<C>`, a second mapped type for one refusal.
+- **Review round 2 (D250):** a window walks a change's splices as far as the new sorted rows can still reach it: an
+  unchanged row behind its rows that no splice took out, or a row put in past its end once no later splice can take a
+  window row out, stops the walk (a removal crossing the end lets a later splice where it stopped reach the window; a
+  run put in at the end costs one comparison per window). A deferred attach skipped for no demand leaves the source
+  idle (a later window attaches it); the calls an attachment made before it resolved are let go of also when it is
+  let go of or rejects; an attach that throws at its call fails as one that rejects. Staging tells this factory's own
+  `self.ordered` from another's (a handle per recording). A pause ends a list's gap, pinned for both lists.
+- **Review round 3 (D254):** a source reads splices that touch as one (their rows put in the op's own array, or one
+  slice of the new rows when several ops brought them) and drops splices that change nothing, so a window's walk costs
+  the splices that reach it and at most two more (one at its length, the first past it; review round 5) whatever form a
+  provider writes a change in (a run of single-row removals behind every window, no-op splices, single-row inserts past
+  the end before a removal). Taken over the alternative, a stop when the window's last row is its end row: that covers
+  removal runs alone, and runs at the source bound every form with one pass per change. An attachment's observer and
+  settlement reach the source through its token, cut when the source lets the attachment go, so neither keeps a source
+  let go of. Staging compares with this recording's own `self.ordered` handle; another's falls to `oneSource`'s refusal
+  (no module set).
+- **Review round 4 (D263):** the token the runtime's observer keeps holds neither the source nor anything of the host:
+  the report a late attachment's detach needs is the settlement's alone, until it settled. The slices of the runs
+  several ops brought are made once the whole change read as splices, so a change that falls back to whole rows copies
+  none. Every change of the source's state goes through one setter, which cuts the token of an attachment the next
+  state does not hold.
+
+## A message of any namespace, formatters per options, preferences by the host's key (ERNDL-1320, 2026-11-30; the main session's D280, D281, D282, D286 for the owner)
+
+- **The problem:** a page renders other plugins' messages (a denial, a tick's label, an author line), and Chord
+  rendered only through a plugin's own bound `t`. p4's hand-made renderer called catalog functions outside the
+  language (`formatTime` in the process locale: "Nov 3, 2026" for a German reader where `t` gives "03.11.2026"),
+  crashed on a contributed message that throws, read inherited keys (`constructor`) and fell back to the
+  first-inserted catalog (a pack sorting first by plugin name). Found in ERNDL-1244's round-2 review (Opus S1, Astra
+  must 3).
+- **The bound `t` over the declaration (D281 (b), D282 Q1 and its addendum, D286 must 1):** `renderMessage(message,
+  language)` calls the bound `t.render`'s own function (`renderData`) with the declaration `defineMessages` made
+  (`MessagesSource`: its own catalogs by canonical locale and its first). That object rides on the first entry of
+  `t.translations` (`Translation.declaration`, set by position, so one catalog object under two locales is marked once)
+  and the composed index keeps it per namespace (`TranslationIndex.own`, with its plugin; the first by plugin name, a
+  second reported `registry_conflict`), in the one pass over the table. Same function, same object: `renderMessage`
+  renders as `t` does by construction. Rejected: fixing p4's copy (a hand-made version of a Chord primitive); English
+  then the key; the first-inserted catalog; only the first catalog in the index (round 0: a partial override made
+  `renderMessage` fall to English where `t` takes its own catalog of the locale); rebuilding the own catalogs from a
+  contribution's rows (round 1: an override in the plugin's own contribution replaced its own catalog, and a bundle of N
+  namespaces was walked N times); positional parts for the lookup (round 1: a larger change of the shared code than
+  passing the declaration). `Translations` stays version 1: the field is optional in contributions and only Chord reads
+  `own`.
+- **A `Language` required (D282 Q2 (a)):** before a host follows a language the caller shows the key. A namespace the
+  host has no declaration of shows the key, reported `unknown`: a plugin whose messages others show contributes its
+  catalogs on every client kind that shows them (D286 should 5).
+- **Formatters per language and options object (D281, Opus S2):** a `WeakMap` by the options object inside the one by
+  the language; the defaults are constants in the same maps. A formatter costs about 34 µs, a format about 1 µs.
+  Outside a render nothing is kept (D282 Q4): no hot path, and the platform's default locale can change. **Accepted
+  cost (D286):** an options literal per call is about 7 µs slower than before (its formatter is made as before and
+  also filed under a key that dies at once); nothing tells a literal from a constant at the call, and a cache by the
+  options' content would compare them serialized (refused by the code rules). Docs point to constants, one per variant.
+- **Preferences by the host's key (D280 (a), D282 Q3 (a)):** `FacetHost.principalKey(principal, context)` exposes the
+  host's key function (valid for the host's life); `preferenceFacet` keys picks by it, so an app whose key leaves the
+  sign-in out keeps one pick per person. Rejected: per-device choices; giving remote factories the key. **Stored keys
+  (D286 must 2, D294 must 1):** every pick is stored under `~` and the host's key: an object lists array-index keys
+  (`"42"`) first, so such a chooser counted as the earliest and was evicted at once at the 10,000 bound. Round 2 kept a
+  key starting with `{` bare so default-key stores stayed readable; but a custom key that is itself JSON then met
+  another principal's old entry (an app keying profile "notes" as `{"id":"local:notes",...}` read what profile
+  "local:notes" chose before the upgrade). Old stores don't matter (Mario, D294: p4 isn't deployed; p2 and p3 lose a
+  language or theme pick once), so one rule: old picks are never read again and age out under the bound. Rejected: an
+  order list beside the picks (a splice per choice); the `{` carve-out; migrating old entries (they can't be told
+  apart from a custom JSON key).
+
+## A replacement gets the object's current members (ERNDL-1358, owner, 2026-12-01)
+
+- **The problem:** a removed method is served to older holders by the provider's replacement in `accepts`, which Chord
+  called as `call(args, ctx)`: it had the caller's arguments and the call's context, nothing of the object it runs on.
+  `accepts` is passed to `host.serve` beside the factory, not built by it, so a replacement cannot close over an
+  object's state. For an object of which there is one per thing (one `MachineV2` per machine), the replacement of
+  `exec` could not reach that machine's `run`; removing a method was unimplementable for such objects (a kind or an
+  interface removing a method, ERNDL-1346).
+- **Taken: `call(args, ctx, current)`.** `current` is the object's current methods and state members as its factory
+  returned them for the caller (`grantedImplementation`'s object: the given members it was granted), typed by the
+  current version with given members optional. It is the attempt's own object, so a per-object replacement reaches its
+  object, and a replacement started before a restart finishes on the old instance's members, as a handler does. Calls
+  through it are the provider's own code: no admission, argument check or call count (the call's grant check of the
+  old method ran first). Same on this host and over a link: the replacement always runs in the provider's attempt.
+- **The context is the call's:** the factory's methods run with the handler's `Ctx`, and the direct call builds none,
+  so `call` is generic in its context, `<X extends Context>(args, ctx: X, current)`, with `current`'s methods taking
+  `X`: a replacement passes its own `ctx` on, and another context (`withCancel(ctx).context`) is a type error, which
+  at runtime would lack the handler's `trace` and `get`. Type-only. Rejected: typing `ctx` as the handler's `Ctx<P>`
+  (`AcceptsTable` would take the principal type, and a facet host typed by its principal would no longer pass where
+  one typed by the base principal is asked for).
+- **An absent member is absent:** the object a grant exposes has a shared empty prototype of no members, so a given
+  method named `toString` not granted reads `undefined`, not `Object.prototype.toString`; it stays a fast object, as
+  one made by `{}` (`Object.create(null)` would make a dictionary-mode object). The prototype is frozen: every
+  projection shares it. A method without
+  arguments is wrapped outside the member check, whose scope a wrapper made there kept, and with it the factory's
+  whole returned object, for the attempt's life (found by this item's GC test).
+- **Methods and state, nothing else:** state too, so a method removed in favour of a state member is served by reading
+  it (`current.notes.value`); events, keyed, `queries` and ordered members stay out of the type (a replacement serves
+  a method; nobody needs them there). Rejected: methods only (that case could not be served); the whole implementation
+  typed (surface nobody uses).
+- **Kept only where needed:** an attempt keeps the object only when its provider has a replacement (`Provider.replaces`,
+  recorded once per binding from its dispatch table), in its rarely used fields; every other attempt keeps nothing more.
+  Rejected: keeping it on every attempt (a pointer and, for a type with given members, the exposed object on every
+  per-thing object, for a feature few providers use).
+- **One rule for an older holder's grant (owner):** "A tick of the holder's version counts as granted only when every
+  member it gives there is. A member removed since counts as granted when a tick that gave it is granted." Two gaps it
+  closes. A removed method a tick gave was refused `forbidden` to every older consumer, and its replacement never ran
+  (the same for a removed given state member's mapping): given members were granted by name under the current grant,
+  which a removed member is in none of. And a member moved to another tick left the older tick listed without it
+  (v1's `work` gave `exec`, v2's `run` gives it: a v1 holder granted `work` alone was shown `work` and no `exec`, so
+  code narrowing by ticks found the member missing). Applied alike by `grantedAt`, the hold's names and `bound.granted`
+  on the wire, the call's and the state member's grant checks, and a reference's last values. Rejected: documenting
+  that only a plain method's replacement runs (every p4 kind gives its methods by ticks, so removing one would be
+  unservable); granting a moved member through the older tick (it would override the provider's newer decision to put
+  it under another tick).
+
+## Cached tables (ERNDL-1354, 2026-12-01; the access model's plan, approved after five review rounds)
+
+- **The problem:** p4's things layer answers who sees what over a handful of small tables, live, for every screen and
+  admission. It hand-built the cache: an asynchronous loader with its own queue, a whole re-read of a workspace after
+  every commit from touched sets every write fills by hand (6,067 rows, 22 ms, for one write in a wide workspace; a
+  write that forgot to fill its set reached nobody), and its own eviction. Other plugins with rule-decided lists would
+  each build it again.
+- **Chord keeps the rows, the commit step keeps them current:** `self.cache(table, spec)`; the step names the changed
+  keys itself (a keyed write its key, a bulk write the keys of its condition, selected in the step before it runs), so
+  no write reports what it changed.
+- **Indexes are declarations over the row's own columns, never functions** (`byEq`, `byPrefix`, with `where` on the
+  row's own columns). A function could read another table untracked, so a change there would leave the index stale,
+  and it cannot be loaded from disk by one index read (the residency item loads every index by its SQL read). Chord
+  refuses a function, a column the cache does not hold, and a form no table index mirrors. Membership across tables is
+  the queries served from memory's (`within`), not an index's.
+- **Named "indexes"** (Mario): the plan's "drawers" are in-memory copies of a table's declared SQL indexes, so they
+  are a cache's `indexes` and read with `index(name)`.
+- **Named `byEq` and `byPrefix`,** not `eq` and `prefix`: those are the query condition builders; one function with
+  two jobs, told apart by its argument's type, was refused. `byPrefix` files at `/`, fixed: paths end their parts with
+  it; the separator is no option until a case needs another.
+- **Ordered indexes are `byEq` only:** SQLite serves an equality range in an index's order, but a prefix range ordered
+  by another column sorts in a temporary B-tree (measured with `EXPLAIN` in the plan's review); a walk under a prefix
+  merges the ordered entries of the parents it holds. One direction per ordered index, as SQL indexes and ordered
+  members have it.
+- **Read-back by key, not a JavaScript evaluator:** an `update` with an expression (`concat`, `replacePrefix`, `add`)
+  is read back from the step's transaction after the writes, so the database decides the stored values (no second
+  evaluator, as the skip test). Cost: one keyed read per changed key of a cached table; none for an `update` of no
+  cached column.
+- **Adopted after `COMMIT`, through a group's overlay before:** a group's later steps and step checks read the earlier
+  steps' changes from an overlay held per backend transaction, as list windows hold a group's run; memory adopts
+  commit by commit, inside the commit's batch, so a cache never shows half a commit and a rolled-back group adopts
+  nothing.
+- **Step checks replace a plugin's own queue:** `tx.check((read) => …)` runs before the commit's writes against the
+  adopted caches plus the overlay. Any throw refuses the commit with that error and the object stays live; Chord has no
+  `refuse` helper (a plugin throws its own, p4 one with a message as data). Inside a check, caches are read through
+  `read` (an own cache read directly shows the adopted state).
+- **`cached` members** carry the caches to other plugins on the host: a read handle resolved at each read through the
+  reference's binding, readable only through a check's `read` (and, next, the queries served from memory), so nobody
+  builds an untracked dependency on another plugin's facts; no facade re-exposes one.
+- **Memory:** text values of the key and indexes are interned with counts, one interner per owner (an attempt's
+  caches share it: the things layer's tables hold the same workspace, thing and party ids, and a pool per table cost
+  about 85 bytes per id per extra table), and keys of several columns are texts of short numbers (the prototype: 866
+  to 200 bytes per tick row from interning, 332 to 262 from short keys); numbers only grow, so a key of a released value
+  never names another row. Order columns are not interned (they form no key, so a shared string would save only their
+  duplicated text). `host(...)` columns are not cached (an
+  address object per row); a `json(...)` column only when listed. The activation loads 1,000 rows per statement inside
+  one turn of the commit queue (bounded transient memory, every row read), each ordered entry sorted once at the end
+  (key order is not the entries' order: filing one by one shifted n(n-1)/2 slots), and registers only if its attempt
+  is still live; a restart's successor loads afresh.
+- **A prefix within equality** (`byPrefix(column, { eq })`): the access model's members by path and party (who is put
+  in where under a workspace) need a prefix range within one party; one `byEq` per party, or a `where` per party, would
+  be a declaration per value. Read as the prefix then the `eq` values, mirrored by a table index on the `eq` columns
+  then the prefix column.
+- **No move when nothing an index reads changed:** an adoption replaces a row in place when its entries and its place in
+  an ordered entry are unchanged, and shifts only the slots between its places when it moves within an ordered entry.
+  Refiling every change moved about 2n slots per ordered index for an edit of a column no index reads.
+- **The facts declare the forms:** `cachedFacts({ name: { row, key, indexes?, ordered? } })`, with the owner's own
+  forms. Rows only left another plugin's reads of the owner's indexes untyped and unchecked, and an owner renaming an
+  index changed no fingerprint (its readers failed at the read instead of waiting `contract_mismatch`). The member check
+  compares the key and each declared form by name; the owner may keep more indexes of its own.
+- **A read handle has no reads of its own:** a holder's `ref.facts.links` is resolved only by a step check's `read`
+  (and the queries served from memory); a read API that throws outside them would be one more thing to refuse. Its
+  types expose nothing; from untyped code a call is a `TypeError`.
+- **Checks are synchronous:** a check runs inside the commit step; a promise returned would read after the step. Its
+  callback's return type admits no promise, and a promise from untyped code refuses the commit `invalid/args`.
+- **The feed after every cache adopted:** a commit changing two cached tables adopts both, then tells both, inside its
+  batch: a subscriber reading the other table sees the commit whole.
+
+## A list read whole (ERNDL-1411, 2026-12-02; the main session's decision for the owner)
+
+- **The problem:** a screen that shows every row (a tree's level, a notebook's notes, a picker filtered on the page)
+  is a list with no end, a state every window already has ("all rows while it has none"), but the declaration could
+  only say it as a number, `{ first: Number.MAX_SAFE_INTEGER }`: a page size meaning "no page", and for a SQL window
+  page arithmetic past the safe integers.
+- **Taken: `self.list(name, source)` without options reads the whole list**, returning `WholeList<T>`, `{ value }`.
+  The member stays `listOf(Row)`, every list rule stays. Rejected: the number behind a named constant (a number
+  standing in for a rule); a new member form or reader (a followed array over the source: a second mechanism with its
+  own demand, failure and restart rules for the same rows).
+- **SQL named queries take it.** Its first run reads every matching row; a commit follows its written rows by key and
+  a bulk write runs it whole, as for any window. That is the cost of a paged list after `more` loaded every row, a
+  state allowed already; its memory (every row stored, keyed and decoded) is stated in design §11. Rejected: refusing
+  it over SQL (one API split by source for no saving: a huge `first` gives the same window).
+- **No `more`.** The handle has none, so nothing can ask a page of a list that has nothing behind it. Rejected: a
+  `ListHandle<T>` whose `more` resolves at once (a method that never does anything).
+- **No kept end, both ways.** A whole list always opens whole (an end kept by paged code before it would cut it), and
+  its object keeps no end for it from its declaration (also when it never shows a value: never followed, a failed first
+  read), so a paged successor opens a first page. Rejected: keeping "no end", which a paged successor would open
+  through, showing every row with a page size asked for; forgetting a paged end only once the whole list shows a value
+  (one that never does left that end to the next paged successor).
+- **Live queries keep their required `first`:** a live query runs again whole on every commit that can change it, and
+  the bound is what keeps that cheap.
+
+## Answers go past the window (ERNDL-1477, 2026-12-03; the owner: "i want this fixed with super high priority ... we can modify that as well", and after five review rounds "we can't break such chord basics": cut back to the first answer, design first)
+
+- **The problem:** the window (decision "Flow control: an ack-clocked window", K = 2) held back every `bound` and
+  `state` alike. A page opening a view sends several holds; their bindings filled the window and the third waited a
+  round trip for an `ack`. Measured at 100 ms per round trip (perf-open, 2026-12-03): picking a workspace from the
+  switcher (6 holds, 4 follows) bound at 216, 232 and 317 ms and showed its lists' rows at 335, 421 and 437 ms: two
+  round trips of 451 ms waiting for acks; a cold deep link three of 768 ms.
+- **Taken: a hold's first `bound` goes past the window; everything else is the window as it was.** The first `bound`
+  answers a `hold` the consumer sent: it goes at the end of the turn its object went live for it, with every hold of
+  the origin binding for the first time in that turn, after the origin's waiting state (as a call's answer does),
+  counted and acknowledged like any other message; a relay forwards it after its own waiting state, as a call's answer.
+  Whether a binding is the first is decided where the `hold` arrives. A `hold` that names its follows (`hold.follows`,
+  ERNDL-1242; p4's pages send them from ERNDL-1476 on) gets those members' values in that `bound`. Commits, rebindings
+  and the first values of members followed later keep the window, its folding and its turns unchanged.
+- **A relay's re-hold carries `rebind`** (protocol 5): once a `bound` for a relayed hold was forwarded downstream, even
+  empty, every later upstream `hold` of it (a route admitting it again, the path's next link after a drop) is marked,
+  and the provider binds it as a rebinding under its window: one client `hold`, one answer. The relay decides nothing
+  about any window; it records only that it forwarded a `bound`.
+- **A relay forwards a filtered `bound` or `state` empty** (round 7, Astra): a first `bound` whose downstream hold was
+  released while it travelled left no entry, and the relay acknowledged it at once; behind a relay upstream that `ack`
+  credited that relay's oldest message of the origin, another provider's, which then pushed a third message past its
+  window. As for filtered events, the message is now forwarded with no entry and its sender kept in the FIFO, so the
+  downstream's acks, in order, stay the only credit (no new mechanism). Such an empty first `bound` still spends the
+  hold's answer (round 8, Astra): its provider sent it past the window, so the relay marks every later re-hold
+  `rebind`; else a route that denies and admits the hold again while each answer travels would buy one more answer
+  per cycle, with no ack. Only a `bound` from the link the hold is held on, or on which a denial released it (the
+  path's fence record), answers it (round 9, Astra): one from another link answers an earlier hold of the id,
+  released, and had marked a replacement on another worker answered, whose own first `bound` then skipped the relay's
+  waiting state. No new state: the hold's upstream link and the path's fence record say it.
+- **Invariants** (design §3, each with its tests): order (no answer overtakes the waiting state, at the provider and at
+  each relay), bound (per hop at most two messages past the window per client `hold`: its group's waiting state and
+  `bound`; input checked before any work; no state per member or past the turn), fairness (pushes keep the window and
+  its turns), linear cost (an ack of a relayed `bound` passes once over the pending calls; one answer microtask per
+  turn).
+- **Rejected:** batching first bindings per turn alone (the measured holds bind in different turns: still the stall);
+  a larger K (a number with no reason, more stale state buffered for a slow consumer); every `bound` outside the window
+  (reload rebinding storms and admission flaps without backpressure); a byte window or credit messages (decision "Flow
+  control: an ack-clocked window").
+- **Rejected after five review rounds** (the history is in ERNDL-1477 and its reviews): sending more kinds past the
+  window, each needing a classification made at send time with state across turns or hosts. Fresh starts as answers
+  (round 3 found one a rebinding produced passing K; round 4 a follow before the snapshot losing it; round 5 the
+  remembered follows quadratic on unchecked input); rebindings of one turn grouped by a turn-end flag (round 4: an ack
+  split them; round 5: an older group starved); pacing readmissions at the relay (round 2: it could not know the
+  worker's turns, mistook forwarded for answered, kept a closed link, walked its FIFO on acks). Each was a patch on
+  state the window's scheduler did not know; the cut-back keeps only the one answer the latency needs, with written
+  invariants. What it gives up: rows of a `follow` sent after its hold bound wait under the window, up to a round trip
+  when two messages are unacknowledged (a member the hold names, a list paused on a live object included, comes in its
+  first `bound`, which waits for its first outcome, when its hold binds the live instance at the object's own version:
+  ERNDL-1476's follow sets); a worker's re-holds after an upstream drop bind as before (two at once, the rest at the
+  next slot).
+
+## A hold declares its follow set (ERNDL-1476, 2026-12-03; the owner: no derived follow sets, the holder declares them; after seven review rounds, cut back to the common case)
+
+- **The problem:** a followed member runs and crosses the link only while something follows it, and `watch` on a
+  reference that is not live yet waits for its first values before it follows. A page holding a notebook and watching
+  its list sent `hold`, waited for `bound`, then sent `follow` and waited again: two round trips where one would do
+  (measured at 100 ms per round trip, perf-open, 2026-12-03: a notebook from its row 3 round trips, Back 1-2).
+- **Taken: the hold names the members its holder reads.** `host.hold(Type, params, context, { follow })` and
+  `host.get` (`HoldOptions<C>`, `FollowedName<C>`, or `"all"`); the reference follows them for its life as a lease
+  taken before it is placed, the `hold` names them (`hold.follows`, no wire change) and its object counts them as any
+  followed member. `followMembers(ref, members | "all")` adds names to a held reference later; a name that is no
+  followed member throws `invalid/member`. Rejected: a lease sent as its own `follow` right after the hold (an ordered
+  link may deliver it after the provider answered the hold, so the reference went live without the member); a follow
+  set derived from what a view watched (the holder declares what it reads; nothing guesses); a `keepFollowing` option
+  (a page's held entry owns its holders' follows until it is released).
+- **The first answer waits for them in the common case only:** when the holder binds the object's live instance at the
+  object's own version and fingerprint, the reference is hydrated only once each declared member has its first outcome
+  (a value, a failure, or a member its grant lacks), and over a link the provider's `bound` waits likewise and carries
+  them. The wait observes the members (`FirstOutcomes`, a dependent until their first change) and ends at their first
+  outcome or when their instance detaches, the one point every path retiring an instance goes through. Rejected after
+  seven review rounds: the same wait during a restart's drain, a rollback or through a version mapping, which needed
+  demand counted per (holder version, member) across draining and successor attempts and found new holes each round,
+  several also on main. Those holders bind as without a follow set, their members coming by their own start; that part
+  is ERNDL-1490 (promised members during a drain, a rollback or a version mapping), with round 7's cases as its spec.
+- **Where it holds, said plainly:** over a link a reference with a follow set is never live without its declared
+  members (the consumer waits for each replica's first outcome, also when the provider bound at once). On the object's
+  own host outside the common case the reference is live at once and its declared members read `not_ready` until their
+  start. Rejected: waiting locally there too (it needs the version-mapped sources ERNDL-1490 builds). Page code always
+  holds over a link, so pages see the first rule.
+- **Found on the way, fixed on main's paths:** a hold on a draining instance sends its version's mapping, not the raw
+  member; a `follow`'s indexes are read off the version the hold binds, not the replacement's contract; a pending hold
+  does not resend a failure it told.

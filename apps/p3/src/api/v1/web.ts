@@ -6,10 +6,16 @@
 
 /// <reference path="./css.d.ts" />
 
-import { type ConnectionState, defineRegistry, type TableItem } from "@earendil-works/chord";
-import { useRegistry } from "@earendil-works/chord/react";
-import { type ComponentType, useEffect, useMemo, useSyncExternalStore } from "react";
-import { BACKGROUND_CONTEXT, reportError } from "./index.ts";
+import {
+	type ConnectionState,
+	defineRegistry,
+	type Host,
+	type RegistryValue,
+	type TableItem,
+} from "@earendil-works/chord";
+import { useHost, useWatch } from "@earendil-works/chord/react";
+import { type ComponentType, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { BACKGROUND_CONTEXT, reportError, withAbortSignal } from "./index.ts";
 
 export * from "@earendil-works/chord/react";
 // The icons p3 offers web facets, by name: Elanor's whole set would weigh 695 KB gzipped in every page, so a plugin
@@ -19,49 +25,68 @@ export {
 	AppsIcon,
 	ArchiveIcon,
 	ArrowBackIcon,
+	ArrowDownwardIcon,
+	ArrowUpwardIcon,
+	AutoAwesomeIcon,
+	AutorenewIcon,
 	BuildIcon,
 	CancelIcon,
+	ChatBubbleIcon,
 	CheckIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	CloseIcon,
+	CloseSmallIcon,
 	CodeIcon,
+	CompressIcon,
 	ContentCopyIcon,
 	DarkModeIcon,
 	DeleteIcon,
 	DescriptionIcon,
+	DockToRightIcon,
+	DraftIcon,
 	EditIcon,
+	EditSquareIcon,
 	ErrorIcon,
 	ExpandLessIcon,
 	ExpandMoreIcon,
 	FolderIcon,
+	ForumIcon,
 	GroupIcon,
 	HistoryIcon,
 	InfoIcon,
 	KeyboardArrowDownIcon,
 	KeyboardArrowUpIcon,
+	LanIcon,
 	LightModeIcon,
 	LinkIcon,
 	LogoutIcon,
 	MenuIcon,
 	MoreHorizIcon,
 	MoreVertIcon,
+	MoveUpIcon,
 	PersonAddIcon,
 	PersonIcon,
 	PersonRemoveIcon,
 	RefreshIcon,
+	ReplyIcon,
+	RestartAltIcon,
 	SearchIcon,
 	SendIcon,
 	SettingsIcon,
+	ShapesIcon,
 	SmartToyIcon,
+	StepsIcon,
+	StopCircleIcon,
 	StopIcon,
 	TerminalIcon,
 	UnarchiveIcon,
+	UploadFileIcon,
 	WarningIcon,
 } from "@earendil-works/elanor-icons-react";
 // The shapes of a conversation as Durable and pi-ai give them, for views of a transcript (types only: nothing loads).
 export type { AssistantMessage, ToolCall, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-export type { ConversationView, EntryRecord, LiveState } from "@earendil-works/pi-durable";
+export type { ConversationView, EntryRecord, InboxItem, InboxState, LiveState } from "@earendil-works/pi-durable";
 export * from "../../../plugins/layout/contract.web.tsx";
 export * from "../../../plugins/things/contract.web.tsx";
 
@@ -100,13 +125,40 @@ export const Components = defineRegistry<readonly ComponentEntry[], ReadonlyMap<
 	{ version: 1 },
 );
 
+type ComponentsValue = RegistryValue<ReadonlyMap<string, TableItem<ComponentEntry>>>;
+
+/**
+ * Each host's `Components` value once a `useComponent` read it (a host keeps one value per registry version, across
+ * reloads). Chord's `useRegistry` starts every mount at `undefined`: a component placed later would draw without its
+ * implementation and grow a frame later; with this it has the implementation at its first render.
+ */
+const componentsRead = new WeakMap<Host, ComponentsValue>();
+
 /**
  * The implementation of `token`, or `undefined` while no plugin offers it, and for a token the running page does not
  * have (reported once per mount): a plugin built against a newer API than this page's base, whose token is undefined
  * here.
  */
 export function useComponent<Props>(token: ComponentToken<Props>): ComponentType<Props> | undefined {
-	const components = useRegistry(Components);
+	const host = useHost();
+	const known = componentsRead.get(host);
+	// Only re-renders when the host's first read resolves; the value lives in `componentsRead`.
+	const [, setRead] = useState<ComponentsValue>();
+	useEffect(() => {
+		if (known !== undefined) return;
+		const abort = new AbortController();
+		host.registry(Components, withAbortSignal(abort.signal, BACKGROUND_CONTEXT)).then(
+			(value) => {
+				componentsRead.set(host, value);
+				setRead(value);
+			},
+			// Rejects when aborted, or when `Components` has no usable value within the host's `readyTimeout`: nothing is
+			// placed then, as with Chord's `useRegistry`.
+			() => {},
+		);
+		return () => abort.abort();
+	}, [host, known]);
+	const components = useWatch(known);
 	// Trust boundary: version skew between a plugin and the page's base, which the types cannot see.
 	const missing = (token as ComponentToken<Props> | undefined) === undefined;
 	useEffect(() => {

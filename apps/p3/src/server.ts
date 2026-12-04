@@ -65,8 +65,11 @@ export type ServerOptions = {
 	readonly dataDir: string;
 	/** Where sessions work by default (`<workRoot>/<Pi's id>/<session id>`); `~/p3-work` unless given. */
 	readonly workRoot?: string;
-	/** The plugin roots: p3's built-in one first (`required`: a plugin of it failing fails the start). */
-	readonly roots: readonly { readonly path: string; readonly required: boolean }[];
+	/**
+	 * The plugin roots: p3's built-in one first (`required`: a plugin of it failing fails the start; `installed` in a
+	 * release, which npm installs: listed once, never watched, D26, D210).
+	 */
+	readonly roots: readonly { readonly path: string; readonly required: boolean; readonly installed?: boolean }[];
 	/** Where it listens: `127.0.0.1` and this port (0: a free one). */
 	readonly port: number;
 	/** How a session's worker process starts. */
@@ -185,12 +188,21 @@ export async function startServer(options: ServerOptions, context: Context): Pro
 		);
 		closers.push(() => plugins.close());
 		// The page's base bundle is built at the first page request or apply, whichever comes first.
-		const web = webSurface(host, {
-			plugins,
-			entry: WEB_ENTRY,
-			paths: ["/", "/*"],
-			page: (request, assets) => pageHtml(request.nonce, assets),
-		});
+		const web = webSurface<P3Principal>(
+			{
+				plugins,
+				entry: WEB_ENTRY,
+				paths: ["/", "/*"],
+				page: (request, assets) => pageHtml(request.nonce, assets),
+				// The page, its scripts and assets load signed out, as p4's do: page code and plugin names are no secret,
+				// every piece of data flows over the authenticated link only. A document a host frames from another origin
+				// (the Radius shell, ERNDL-1199) is another site's request, which Chord never authenticates.
+				public: true,
+			},
+			context,
+		);
+		// Before the plugins' close (closers run last first): a build under way stops, its child killed.
+		closers.push(() => web.close());
 		const used = usedRunner(host, context);
 		const sessions = host.route(
 			Session,

@@ -24,7 +24,7 @@ async function shows(notes: Reference<typeof Notes>, text: string, name: string)
 	await until(
 		notes.list,
 		({ rows: [first] }) => first?.text === text && first.author.kind === "person" && first.author.name === name,
-		within(`"${text}" by ${name}`, context, 10_000),
+		within(`"${text}" by ${name}`, context),
 	);
 }
 
@@ -40,18 +40,14 @@ describe("the notes end to end", () => {
 		const bens = await (await e.client(ben)).get(Notes, notebook, context);
 		// Ben's page shows the list: it follows them for the whole test (ERNDL-1242: a `listOf` member runs while followed).
 		(await bens.list.watch(context)).start(async () => {});
-		assert.deepEqual([anns.name.value, [...anns.granted].sort()], ["Plan", ["add", "edit", "remove"]]);
+		assert.deepEqual([anns.name.value, [...anns.granted].sort()], ["Plan", ["add", "edit", "remove", "write"]]);
 		assert.deepEqual([bens.name.value, bens.add, bens.granted.size], ["Plan", undefined, 0]);
 		await anns.add!({ text: "before the reload" }, context);
 		await shows(bens, "before the reload", "Ann");
 		const applied = await e.reload("notes", "@earendil-works/p3-notes");
 		assert.equal(applied.stopped, undefined);
 		assert.deepEqual(restarted(applied, NotesKind.name), { changed: ["@earendil-works/p3-notes"], restarted: 2 });
-		await until(
-			anns.state,
-			(state) => state.kind === "live" && anns.add !== undefined,
-			within("Ann live", context, 10_000),
-		);
+		await until(anns.state, (state) => state.kind === "live" && anns.add !== undefined, within("Ann live", context));
 		await anns.add!({ text: "after the reload" }, context);
 		await shows(bens, "after the reload", "Ann");
 		// A second edit of the same file reloads again (Astra, round 3: a repeated export did not build).
@@ -60,7 +56,7 @@ describe("the notes end to end", () => {
 		await until(
 			anns.state,
 			(state) => state.kind === "live" && anns.add !== undefined,
-			within("Ann live again", context, 10_000),
+			within("Ann live again", context),
 		);
 		assert.deepEqual(
 			bens.list.value.rows.map(({ text }) => text),
