@@ -1,0 +1,94 @@
+"""Offline invariants. Inject a deterministic transport, not a simulated proof oracle."""
+import asyncio
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import archive
+from exact import recurrence
+import runtime
+
+
+class Notebook(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.db.row_factory = sqlite3.Row
+        self.addCleanup(self.db.close)
+
+    def init(self, **overrides):
+        archive.create(self.db, dict(dict(problem='test', mode='exchange', lanes=2, concurrency=1,
+                                          model='test', effort='high', max_tokens=1000, timeout=20,
+                                          wall_seconds=20, calls=4, lab=None), **overrides))
+
+    async def reply(self, request):
+        await asyncio.sleep(0)
+        return {'text': json.dumps({'claim': 'candidate', 'kind': 'proof-candidate', 'used': [1, 9999],
+                                    'query': {'op': 'recurrence', 'terms': [1,1,2,3,5,9], 'holdout': 2}}),
+                'usage': {'output': 12}}
+
+    async def test_exchange(self):
+        self.init()
+        self.assertEqual(await runtime.run(self.db, self.reply), '')
+        items = archive.cards(self.db)
+        self.assertEqual(len(items), 4)
+        self.assertEqual(items[0]['used'], [])
+        self.assertEqual(items[1]['used'], [1])
+        self.assertEqual(items[0]['checks']['experiment']['failed_indices_zero_based'], [5])
+        self.assertEqual(items[0]['kind'], 'proof-candidate')
+        self.assertEqual(await runtime.run(self.db, self.reply), '')
+        self.assertEqual(len(archive.cards(self.db)), 4)
+
+    async def test_independent(self):
+        self.init(mode='independent', concurrency=2)
+        await runtime.run(self.db, self.reply)
+        rows = self.db.execute('SELECT id,lane,shown FROM attempts').fetchall()
+        self.assertEqual([r['lane'] for r in rows], [0,1,0,1])
+        self.assertEqual([json.loads(r['shown']) for r in rows], [[],[],[1],[2]])
+
+    async def test_fail_closed(self):
+        self.init()
+        async def unavailable(request):
+            raise runtime.StopRun('usage limit')
+        self.assertEqual(await runtime.run(self.db, unavailable), 'usage limit')
+        self.assertEqual(self.db.execute('SELECT state FROM attempts').fetchone()[0], 'failed')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM attempts').fetchone()[0], 1)
+
+    async def test_crash_reservations_count(self):
+        self.init(calls=1)
+        archive.reserve(self.db, 0, [])
+        await runtime.run(self.db, self.reply)
+        self.assertEqual([r[0] for r in self.db.execute('SELECT state FROM attempts')], ['interrupted'])
+
+    async def test_cancel(self):
+        self.init()
+        started = asyncio.Event()
+        async def hang(request):
+            started.set()
+            await asyncio.Event().wait()
+        runner = asyncio.create_task(runtime.run(self.db, hang))
+        await started.wait()
+        runner.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await runner
+        self.assertEqual(self.db.execute('SELECT state FROM attempts').fetchone()[0], 'interrupted')
+
+    def test_no_proof_promotion(self):
+        card = archive.decode('{"claim":"x","kind":"theorem","verified":true}', [])
+        self.assertNotIn('verified', card)
+        self.assertEqual(card['kind'], 'observation')
+        self.assertEqual(archive.decode('a free-form proof', [])['kind'], 'unstructured')
+
+    def test_exact(self):
+        def fit(terms, h):
+            return recurrence(dict(op='recurrence', terms=terms, holdout=h))
+        self.assertEqual(fit([1,1,2,3,5,8,13], 3)['coefficients_most_recent_first'], ['1','1'])
+        self.assertEqual(fit([8,4,2,1], 1)['coefficients_most_recent_first'], ['1/2'])
+        self.assertIn('error', fit([True,1,2,3], 1))
+        self.assertIn('error', fit(list(range(100)), 1))
+
+
+if __name__ == '__main__':
+    unittest.main()
