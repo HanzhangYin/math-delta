@@ -59,7 +59,12 @@ const DEFAULT_PROJECT_TRUST_BY_LABEL = new Map(
 	Object.entries(DEFAULT_PROJECT_TRUST_LABELS).map(([value, label]) => [label, value as DefaultProjectTrust]),
 );
 
+export interface AppSetting extends SettingItem {
+	onChange: (value: string) => void;
+}
+
 export interface SettingsConfig {
+	appSettings?: readonly AppSetting[];
 	autoCompact: boolean;
 	defaultModel: string;
 	currentModel?: Model<any>;
@@ -911,6 +916,8 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
+		items.unshift(...(config.appSettings ?? []));
+
 		// Add borders
 		this.addChild(new DynamicBorder());
 
@@ -1022,6 +1029,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "theme":
 						callbacks.onThemeChange(newValue);
+						break;
+					default:
+						config.appSettings?.find((item) => item.id === id)?.onChange(newValue);
 						break;
 				}
 			},

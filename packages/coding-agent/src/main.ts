@@ -70,7 +70,7 @@ import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
-import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
+import { InteractiveMode, type InteractiveModeOptions, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
@@ -599,7 +599,7 @@ function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | u
 	return paths?.map((value) => (isLocalPath(value) ? resolvePath(value, cwd) : value));
 }
 
-export interface MainOptions {
+export interface MainOptions extends Pick<InteractiveModeOptions, "getAppSettings"> {
 	extensionFactories?: InlineExtension[];
 }
 
@@ -1045,6 +1045,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
 		const interactiveMode = new InteractiveMode(runtime, {
+			getAppSettings: options?.getAppSettings,
 			migratedProviders,
 			startupDiagnostics,
 			// A fallback to another model is already in startupDiagnostics.

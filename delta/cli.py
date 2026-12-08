@@ -14,6 +14,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archive
 import runtime
+import swarm
 
 SESSIONS = runtime.ROOT / '.delta' / 'sessions'
 DEFAULTS = SESSIONS.parent / 'config' / 'defaults.json'
@@ -38,14 +39,17 @@ def name(s):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog='delta-math', description='Investigate mathematics in a private, budgeted research archive.')
+    p = argparse.ArgumentParser(prog='delta-math', description='Run delta-math without arguments in a terminal to open the fork’s Pi chat with Delta research tools.')
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('models', help='list Codex catalog models and efforts (not account entitlements)')
     sub.add_parser('login', help='authorize Codex for this project only')
-    sub.add_parser('list', help='list local investigations')
+    sub.add_parser('notebook', help='open the earlier notebook-only terminal')
+    sub.add_parser('plain', help='open the line-based session menu')
+    listing = sub.add_parser('list', help='list local investigations')
+    listing.add_argument('--problems', action='store_true', help='include a short problem statement for each session as JSON')
     conf = sub.add_parser('config', help='inspect optional checkout-local defaults')
     conf.add_argument('--init', action='store_true', help='write a new defaults.json without overwriting')
-    init = sub.add_parser('init', help='create a new session; does not contact a model')
+    init = sub.add_parser('init', help='create a session (use --mode swarm for agent-selected follow-ups)')
     init.add_argument('session', type=name)
     init.add_argument('--source', type=Path, action='append', default=[], help='opt in to searching this local reference (.txt/.md, up to 8 files)')
     init.add_argument('--schubert-archive', type=Path, help='enable read-only retrieval from this Schubert checkout')
@@ -57,13 +61,14 @@ def parser():
     group = init.add_mutually_exclusive_group(required=True)
     group.add_argument('--problem', type=Path, help='UTF-8 text file, at most 24 KiB')
     group.add_argument('--lab', type=integer(0, 2**63-1), metavar='SEED', help='checkable research instance')
-    init.add_argument('--mode', choices=['solo', 'independent', 'exchange'], default='exchange')
+    init.add_argument('--mode', choices=['solo', 'independent', 'exchange', 'swarm'], default='exchange',
+                      help='choose how lanes collaborate (default: %(default)s). In swarm mode agents post and claim follow-up questions.')
     init.add_argument('--model', default=TEMPLATE['model'], help='exact Codex catalog ID without provider prefix')
     init.add_argument('--effort', default='high')
     init.add_argument('--auth', choices=['pi-readonly', 'private'], default='pi-readonly',
                       help='read existing Pi OAuth without refresh, or use the isolated login; never switch automatically')
     init.add_argument('--calls', type=integer(1, 512), default=4, help='lifetime attempt budget, including interrupted and failed attempts')
-    init.add_argument('--lanes', type=integer(1, 16), help='number of persistent reasoning trajectories (default: 1 solo, 2 otherwise)')
+    init.add_argument('--lanes', type=integer(1, 16), help='number of persistent reasoning trajectories (default: 1 solo, otherwise at least 2 and enough for the configured concurrency)')
     init.add_argument('--concurrency', type=integer(1, 8), default=1, help='maximum simultaneous model calls')
     init.add_argument('--exchange-every', type=integer(1, 512), default=1,
                       help='in exchange mode, import peers every Nth lane dispatch starting with its first')
@@ -76,7 +81,9 @@ def parser():
         if cmd == 'run':
             s.add_argument('--publish-history', action='store_true', help='enable ongoing publication for this connected session')
         if cmd == 'show':
-            s.add_argument('--json', action='store_true', help='export the full notebook as JSON')
+            fmt = s.add_mutually_exclusive_group()
+            fmt.add_argument('--overview', action='store_true', help='export a compact JSON overview for the terminal')
+            fmt.add_argument('--json', action='store_true', help='export the full notebook as JSON')
         if cmd == 'extend':
             s.add_argument('extra_calls', type=integer(1, 512))
     return p
@@ -109,15 +116,18 @@ def summary(db):
             t = r['ended'] - attempts[0]['started']
             first = t if first is None else min(t, first)
             best = cert['score'] if best is None else max(best, cert['score'])
-    return dict(config=cfg, attempts=attempts, measured_usage=usage, verified_instance_best=best,
+    extra = {'questions': swarm.board_status(db)} if cfg['mode'] == 'swarm' else {}
+    return dict(**extra, config=cfg, attempts=attempts, measured_usage=usage, verified_instance_best=best,
                 seconds_to_first_positive_certificate=first)
 
 
-def main():
+def main(argv=None):
     os.umask(0o077)
-    argv = sys.argv[1:]
+    if argv is None:
+        argv = sys.argv[1:]
+    interactive = not argv and sys.stdin.isatty() and sys.stdout.isatty()
     defaults = TEMPLATE.copy()
-    if argv[:1] in (['init'], ['config']) and DEFAULTS.is_file():
+    if (interactive or argv[:1] in (['init'], ['config'])) and DEFAULTS.is_file():
         try:
             with DEFAULTS.open('rb') as f:
                 data = f.read(4097)
@@ -127,10 +137,26 @@ def main():
             defaults.update(local)
         except ValueError:
             raise SystemExit('Invalid .delta/config/defaults.json. Use only supported fields and types.')
+    if interactive:
+        if not (runtime.ROOT / 'packages/coding-agent/dist/main.js').is_file():
+            raise SystemExit('Build the cloned Pi CLI with npm run build:offline, or use ./delta-math plain.')
+        profile = SESSIONS.parent / 'pi'
+        work = profile / 'work'
+        work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chdir(work)
+        env = dict(runtime.environment(), PI_CODING_AGENT_DIR=str(profile / 'agent'),
+                   PI_CODING_AGENT_SESSION_DIR=str(profile / 'sessions'), PI_OFFLINE='1', DO_NOT_TRACK='1')
+        os.execvpe('node', ['node', str(runtime.ROOT / 'delta/pi-chat.mjs'), defaults['model'],
+                            defaults['effort'], defaults['auth']], env)
     if argv[:1] == ['init']:
         # Validate file defaults with the same argparse rules, then apply CLI overrides.
         argv = argv[:1] + ['--' + k.replace('_', '-') + '=' + str(v) for k, v in defaults.items()] + argv[1:]
     args = parser().parse_args(argv)
+    if args.cmd == 'notebook':
+        os.execlp('node', 'node', str(runtime.ROOT / 'delta/workspace.mjs'))
+    if args.cmd == 'plain':
+        from terminal import terminal
+        return terminal(SESSIONS, main)
     if args.cmd == 'config':
         if args.init:
             DEFAULTS.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -143,8 +169,18 @@ def main():
     if args.cmd in ('models', 'login'):
         return subprocess.call(['node', str(runtime.BRIDGE), args.cmd], cwd=runtime.ROOT, env=runtime.environment())
     if args.cmd == 'list':
-        for p in sorted(SESSIONS.glob('*/archive.sqlite')):
-            print(p.parent.name)
+        paths = sorted(SESSIONS.glob('*/archive.sqlite'))
+        if args.problems:
+            problems = []
+            for path in paths:
+                with closing(archive.connect(path)) as db:
+                    problem = archive.config(db)['problem']
+                preview = ' '.join(problem.split())
+                problems.append(dict(name=path.parent.name, problem=preview[:200] + ('…' if len(preview) > 200 else '')))
+            print(archive.pack(problems))
+        else:
+            for path in paths:
+                print(path.parent.name)
         return 0
     if args.cmd == 'history':
         from history import lookup
@@ -174,7 +210,7 @@ def main():
             cfg['sources'] = [snapshot(p) for p in args.source]
         except ValueError as e:
             raise SystemExit(str(e) if not isinstance(e, UnicodeError) else 'Sources must be UTF-8.')
-        cfg['lanes'] = args.lanes or (1 if args.mode == 'solo' else 2)
+        cfg['lanes'] = args.lanes or (1 if args.mode == 'solo' else max(2, args.concurrency))
         if (args.mode == 'solo' and cfg['lanes'] != 1) or args.concurrency > cfg['lanes']:
             raise SystemExit('Solo uses one lane. Concurrency must not exceed the number of lanes.')
         if args.lab is not None:
@@ -194,23 +230,41 @@ def main():
         folder.mkdir(mode=0o700)
         with closing(archive.connect(path)) as db:
             archive.create(db, cfg)
-        print(f'Created {path}. No model requests sent.')
+        print(f'Created {path} in {args.mode} mode. No model requests sent.')
         return 0
     if not path.is_file():
         raise SystemExit('Unknown session. Use init or list.')
     with closing(archive.connect(path)) as db:
         if args.cmd == 'show':
+            if args.overview:
+                cfg = archive.config(db)
+                recent = db.execute('SELECT id,lane,state,card,checks,error FROM attempts ORDER BY id DESC LIMIT 8')
+                notes = []
+                for row in reversed(recent.fetchall()):
+                    card = json.loads(row['card']) if row['card'] else {}
+                    notes.append(dict(id=row['id'], lane=row['lane'], state=row['state'],
+                                      text=card.get('claim') or row['error'] or '', argument=card.get('argument', '')[:1600],
+                                      checks=list(json.loads(row['checks'] or '{}'))))
+                questions = swarm.board_status(db) if cfg['mode'] == 'swarm' else []
+                print(archive.pack(dict(session=args.session, mode=cfg['mode'], model=cfg['model'], effort=cfg['effort'],
+                                        calls=cfg['calls'], used=db.execute('SELECT count(*) FROM attempts').fetchone()[0],
+                                        sources=[s['name'] for s in cfg.get('sources', [])],
+                                        schubert_archive=cfg.get('schubert_archive'),
+                                        problem=cfg['problem'], notes=notes, questions=questions[-8:])))
+                return 0
             data = summary(db)
             if args.json:
                 print(json.dumps(data, indent=2, ensure_ascii=True))
             else:
-                print(f"{args.session}: {len(data['attempts'])}/{data['config']['calls']} attempts. Best checked finite score: {data['verified_instance_best']}")
+                print(f"{args.session} ({data['config']['mode']} mode): {len(data['attempts'])}/{data['config']['calls']} attempts. Best checked finite score: {data['verified_instance_best']}")
                 for a in data['attempts']:
                     card = a['card'] or {}
                     # Escape control characters from provider output on a user's terminal.
                     print(f"#{a['id']} lane {a['lane']} {a['state']}: " + json.dumps(card.get('claim', a['error']), ensure_ascii=True))
                     if a['checks']:
                         print('  Checks:', archive.pack(a['checks']))
+                for q in data.get('questions', []):
+                    print(f"Follow-up #{q['origin']} ({q['state']}):", json.dumps(q['question']))
                 print('Use show --json for arguments, provenance and usage. Prose is not verified.')
             return 0
         with lock(folder):
@@ -231,6 +285,7 @@ def main():
                     cfg.update(publish_history=True, publication_id=uuid.uuid4().hex)
                     with db:
                         db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
+            print(f"Running {args.session} in {archive.config(db)['mode']} mode.", flush=True)
             reason = asyncio.run(runtime.run(db))
             if reason:
                 print('Stopped:', reason, file=sys.stderr)

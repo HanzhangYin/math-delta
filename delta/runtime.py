@@ -8,6 +8,7 @@ import time
 
 import archive
 import findings
+import swarm
 import sqlite3
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,12 +87,26 @@ async def run(db, call=None):
                 break
             while not stop and used < c['calls'] and len(live) < c['concurrency']:
                 busy = {v[1] for v in live.values()}
-                lane = min((i for i in range(c['lanes']) if i not in busy), key=lambda i: (occupied.get(i, 0), i))
+                available = set(range(c['lanes'])) - busy
+                board = assignment = None
+                if c['mode'] == 'swarm':
+                    lane, assignment = swarm.dispatch(db, available, occupied)
+                    board = swarm.offers(db, used)
+                else:
+                    lane = min(available, key=lambda i: (occupied.get(i, 0), i))
                 memory = archive.select(db, c['mode'], lane, c.get('exchange_every', 1))
+                if assignment:
+                    required = {assignment['origin'], assignment['latest_result']}
+                    required.difference_update(note['id'] for note in memory)
+                    memory.extend(note for note in archive.cards(db) if note['id'] in required)
                 shown = [m['id'] for m in memory]
                 request = dict(model=c['model'], effort=c['effort'], prompt=archive.prompt(c, lane, memory),
                                maxTokens=c['max_tokens'], timeoutMs=max(1, int(1000 * min(c['timeout'], remaining))))
-                key = archive.reserve(db, lane, shown, request)
+                offered = None
+                if board is not None:
+                    request['prompt'] += '\n' + swarm.guide(board, assignment)
+                    offered = [entry['origin'] for entry in board]
+                key = archive.reserve(db, lane, shown, request, assignment, offered)
                 live[asyncio.create_task(call(request))] = key, lane, shown
                 used += 1
                 occupied[lane] = occupied.get(lane, 0) + 1

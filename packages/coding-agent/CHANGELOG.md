@@ -4,6 +4,7 @@
 
 ### Added
 
+- Embedded Pi launchers can supply application settings in the interactive `/settings` menu. Delta uses this for swarm mode.
 - `pi.getAllTools()` reports each tool's `outputSchema`
 - Codemode scripts can call `api(...)`: a namespace's signatures (an index of its tools when large), tools by name in any spelling (`github`, `mcp__github__get_me`, `github.get_me`), or a search (`{ query, namespace? }`), as compact TypeScript
 - `models.json` `compat.supportsTemperature` accepts `"effort-none"`, which sends `temperature` only when the request's reasoning effort is `none` on `openai-completions`, `openai-responses`, and `azure-openai-responses`, and means `false` on other APIs. See [models-configuration.md](docs/models-configuration.md)

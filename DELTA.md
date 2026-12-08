@@ -1,8 +1,21 @@
 # Delta: a mathematical discovery notebook
 
-Delta spends a bounded number of ChatGPT reasoning calls on **one mathematical question**. A turn can leave an argument, a counterexample candidate, a failed line of attack, a reference excerpt, or a replayable finite experiment. Another trajectory can use that result without inheriting the whole conversation. The unit of exchange is mathematical work, not an agent persona.
+Launch `./delta-math` to open Pi. In `/settings`, select **Swarm mode** and press Enter to switch it on or off. The footer shows the active mode. The first launch starts with swarm off. Delta remembers your choice for future launches in this checkout.
 
-**Start here:** the checkout is built. From `/home/han/new-hardness/math-delta`:
+With swarm off, ordinary messages go to Pi’s chat agent with Delta’s notebook lookup tools. With swarm on, each new text question starts its own budgeted investigation. Type the question directly. To run a single investigation in either mode, use `/swarm QUESTION`.
+
+Delta saves the question, starts the agents, and displays their notes and follow-up questions in Pi. Agents can pursue independent ideas and pick up questions raised by a peer. The stock settings give them two research trajectories and four model calls in total, with one call in flight at a time. The checkout’s configured budget and concurrency apply. Use `/delta-stop` to interrupt a run.
+
+### Other notebook controls
+
+Chat turns use the subscription separately from the research budget. Pi’s chat footer shows a catalog cost estimate. This checkout stores its Pi settings and chat history under `.delta/pi/`.
+
+- `/problems` browses notebooks locally, including when authentication is unavailable. `/delta-show NAME` displays recent notes and the swarm’s follow-up questions.
+- `/delta-new NAME` opens Pi’s mode picker, question editor and call-budget prompt. Saving the notebook makes zero model calls.
+- `/delta-run NAME` starts or resumes research within that notebook’s budget. Use `/delta-stop` to interrupt it or `/delta-extend NAME N` to add calls.
+- Pi’s `/new` and `/resume` manage chats. Delta notebooks retain their separate SQLite history. `./delta-math notebook` opens the earlier notebook-only editor and `./delta-math plain` opens the line-based menu.
+
+For scripted use, run the subcommands directly:
 
 ```sh
 ./delta-math models
@@ -38,7 +51,7 @@ npm run build:offline
 
 This builds the cloned CLI and provider. If a local `delta/bridge/node_modules/` exists, Node uses its lockfile-pinned Pi AI package instead of the built workspace provider. Both used version 1.7.0 here. The [private-login-only bridge](delta/bridge/README.md) also works without a full workspace build. That shortcut does **not** build the cloned CLI needed for `pi-readonly`.
 
-The branch is `delta/main`, with the official `badlogic/pi-mono` URL retained as `upstream`. Initial upstream commit: `ec4f8c0e338a2ce4f7341169f22c4e071139513e`. New research code is in `delta/`; the original package sources and the installed `pi` command are unchanged. For an upstream update, fetch into this clone, review changes to OAuth, model capabilities and request limits, then repeat build and tests before sending live requests.
+The branch is `delta/main`, with the official `badlogic/pi-mono` URL retained as `upstream`. Initial upstream commit: `ec4f8c0e338a2ce4f7341169f22c4e071139513e`. Delta’s research code lives in `delta/`. The fork’s interactive settings menu accepts a row from the Delta launcher. The installed `pi` command uses its own configuration. For an upstream update, fetch into this clone, review changes to OAuth, model capabilities and request limits, then repeat build and tests before sending live requests.
 
 ## Authentication and isolation
 
@@ -99,3 +112,17 @@ This setting persists. Delta publishes earlier completed structured notes on res
 The shared SQLite file lives at `research/schubert-calculus/delta-findings/findings.sqlite` inside the connected checkout. Each note carries its session identity, attempt, model, timestamp, claim, argument, next step and scoped checker results. All generated prose has status `unreviewed`. The canonical mechanism registry continues to supply reviewed verdicts and corrections. The shared record retains available finite witnesses and experiment inputs for retrieval with `--evidence`. Publication does not include the raw prompt, reply, or reference library.
 
 If the archive is unavailable, Delta keeps committed results in the notebook. Restore access and run the same session again. Its stable publication ID and attempt numbers let Delta retry missing writes even after the model-call budget is exhausted.
+
+### Agent-selected follow-ups
+
+Start a session with `--mode swarm` to let lanes organize work on discoveries as they arrive.
+
+```sh
+./delta-math init swarm-runs --problem delta/examples/runs.txt --mode swarm --lanes 3 --concurrency 2 --calls 8
+./delta-math run swarm-runs
+./delta-math show swarm-runs
+```
+
+Each structured note can post one concrete question with `propose`. Other lanes see a bounded list of questions alongside their own research context. A lane can volunteer by returning `take` with a displayed question ID, or continue its independent work. Delta accepts the first available claim when it commits the note. The winning lane gets priority for its next call, with the originating note, its checks and the latest partial result. Posting, choosing and reporting all use ordinary research calls within the session budget.
+
+The worker records its argument and reports `outcome` as `partial` or `addressed`. Partial work, failed calls and interrupted calls release the question for another attempt. An addressed question records the agent's judgment, with any checker output attached to the result note. Use `show --json` to inspect claims, conflicts, source and result attempt IDs, and evidence. The board is local to the investigation and survives a restart or budget extension.

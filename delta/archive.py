@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from exact import recurrence
+import swarm
 
 KINDS = ('conjecture', 'proof-candidate', 'construction', 'observation', 'obstruction', 'refutation-candidate', 'literature-lead')
 SCHEMA = '''
@@ -31,6 +32,8 @@ def connect(path: Path):
 
 def create(db, config):
     db.executescript(SCHEMA)
+    if config.get('mode') == 'swarm':
+        db.executescript(swarm.SCHEMA)
     with db:
         db.execute('INSERT INTO settings VALUES (?)', (pack(config),))
 
@@ -57,11 +60,16 @@ def ensure_records(db):
                 db.execute(f'ALTER TABLE attempts ADD COLUMN {col} TEXT')
 
 
-def reserve(db, lane, shown, request=None):
+def reserve(db, lane, shown, request=None, assignment=None, offered=None):
     with db:
         record = dict(request, research_code_sha256=code_id()) if request else None
-        return db.execute('INSERT INTO attempts(lane,started,state,shown,request) VALUES (?,?,?,?,?)',
+        if offered is not None:
+            record['offered_questions'] = offered
+        key = db.execute('INSERT INTO attempts(lane,started,state,shown,request) VALUES (?,?,?,?,?)',
                           (lane, time.time(), 'pending', pack(shown), pack(record) if record else None)).lastrowid
+        if assignment:
+            db.execute('UPDATE questions SET worker=? WHERE origin=?', (key, assignment['origin']))
+        return key
 
 
 def fail(db, key, reason, usage=None):
@@ -70,7 +78,7 @@ def fail(db, key, reason, usage=None):
                    (time.time(), reason, pack(usage) if usage else None, key))
 
 
-def decode(text, shown):
+def decode(text, shown, swarm_mode=False):
     # Retain free-form mathematics even if the model fails the wire format.
     body = text.strip()
     if body.startswith('```') and body.endswith('```'):
@@ -87,6 +95,13 @@ def decode(text, shown):
         for k in ('certificate', 'query'):
             if obj.get(k) is not None and len(pack(obj[k])) <= 24000:
                 card[k] = obj[k]
+        if swarm_mode:
+            if isinstance(obj.get('propose'), str) and obj['propose'].strip():
+                card['propose'] = obj['propose'].strip()[:1500]
+            if type(obj.get('take')) is int:
+                card['take'] = obj['take']
+            if obj.get('outcome') in ('addressed', 'partial'):
+                card['outcome'] = obj['outcome']
         return card
     except (ValueError, RecursionError):
         return {'kind': 'unstructured', 'direction': '', 'claim': 'Unparsed model note',
@@ -94,7 +109,7 @@ def decode(text, shown):
 
 
 def finish(db, key, c, text, usage, shown):
-    card = decode(text, shown)
+    card = decode(text, shown, c.get('mode') == 'swarm')
     checks = {}
     query = card.get('query')
     if c['lab'] is not None and isinstance(query, dict) and query.get('op') == 'pack':
@@ -124,6 +139,10 @@ def finish(db, key, c, text, usage, shown):
             from lab.completion import bound
             checks['retained_upper'] = bound(c['lab'], card['certificate'])
     with db:
+        if c.get('mode') == 'swarm':
+            request = db.execute('SELECT request FROM attempts WHERE id=?', (key,)).fetchone()[0]
+            offered = json.loads(request).get('offered_questions', []) if request else []
+            swarm.record(db, key, card, offered)
         db.execute("UPDATE attempts SET ended=?,state='done',card=?,checks=?,usage=?,reply=? WHERE id=?",
                    (time.time(), pack(card), pack(checks), pack(usage), text, key))
 
@@ -158,6 +177,9 @@ def excerpt(card):
     # Keep complete witnesses when small. Never present a truncated array as a witness.
     view = {k: card[k] for k in ('id', 'kind', 'direction', 'claim', 'next', 'checks')}
     view['argument_excerpt'] = card['argument'][:2800]
+    for k in ('propose', 'take', 'claim_accepted', 'worked_on', 'outcome'):
+        if k in card:
+            view[k] = card[k]
     for k in ('query', 'certificate'):
         if k in card:
             view[k] = card[k] if len(pack(card[k])) <= 3000 else '[omitted for length]'
