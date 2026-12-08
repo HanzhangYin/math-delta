@@ -1,10 +1,16 @@
 # Delta: a mathematical discovery notebook
 
-Launch `./delta-math` to open Pi. In `/settings`, select **Swarm mode** and press Enter to switch it on or off. The footer shows the active mode. The first launch starts with swarm off. Delta remembers your choice for future launches in this checkout.
+Launch `./delta-math` and open `/settings`. Press Enter on **Research mode** to cycle through the three choices. The footer shows the current choice, which Delta remembers for this checkout.
 
-With swarm off, ordinary messages go to Pi’s chat agent with Delta’s notebook lookup tools. With swarm on, each new text question starts its own budgeted investigation. Type the question directly. To run a single investigation in either mode, use `/swarm QUESTION`.
+| Mode | What happens when you send a message |
+|---|---|
+| Chat | Pi answers with Delta’s notebook lookup tools. This is the initial mode. |
+| Swarm | Each question starts a separate research notebook and uses its configured budget. |
+| Goal swarm | The first message sets an objective. Later messages direct the agents working on that same notebook. Each turn uses up to one call per configured lane, within the notebook’s shared lifetime budget. |
 
-Delta saves the question, starts the agents, and displays their notes and follow-up questions in Pi. Agents can pursue independent ideas and pick up questions raised by a peer. The stock settings give them two research trajectories and four model calls in total, with one call in flight at a time. The checkout’s configured budget and concurrency apply. Use `/delta-stop` to interrupt a run.
+For example, enter **Find a recurrence for these counts**, then **Check the boundary case at n = 0**. In Goal swarm, both turns share the original objective, saved research notes and budget. The workers see the three most recent user directions. The default budget is four calls across two lanes. Once exhausted, use `/delta-extend NAME N` before sending another direction.
+
+`/goal` shows the checkout’s selected objective and notebook name. `/goal OBJECTIVE` starts a goal directly when none is selected. Switching to Chat pauses goal input. `/goal clear` detaches the objective and keeps the notebook. `/swarm QUESTION` runs a separate investigation in any mode. Use `/delta-stop` to interrupt an active run.
 
 ### Other notebook controls
 

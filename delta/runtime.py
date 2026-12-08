@@ -59,7 +59,7 @@ async def ask(request, auth):
             await proc.wait()
 
 
-async def run(db, call=None):
+async def run(db, call=None, *, turn_limit=None):
     c = archive.config(db)
     if call is None:
         def call(request):
@@ -76,16 +76,17 @@ async def run(db, call=None):
             return f'Archive publication pending: {exc}. Resume with run after repairing the archive.'
     occupied = dict(db.execute('SELECT lane, count(*) FROM attempts GROUP BY lane'))
     used = sum(occupied.values())
+    ceiling = c['calls'] if turn_limit is None else min(c['calls'], used + turn_limit)
     until = time.monotonic() + c['wall_seconds']
     live = {}
     stop = ''
     try:
-        while live or (used < c['calls'] and not stop):
+        while live or (used < ceiling and not stop):
             remaining = until - time.monotonic()
             if remaining <= 0:
                 stop = 'invocation wall limit'
                 break
-            while not stop and used < c['calls'] and len(live) < c['concurrency']:
+            while not stop and used < ceiling and len(live) < c['concurrency']:
                 busy = {v[1] for v in live.values()}
                 available = set(range(c['lanes'])) - busy
                 board = assignment = None

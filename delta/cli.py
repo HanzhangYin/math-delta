@@ -1,8 +1,9 @@
 """Public command for the Delta mathematical search notebook (POSIX)."""
 import argparse
 import asyncio
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, redirect_stdout
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,10 @@ def parser():
     sub.add_parser('login', help='authorize Codex for this project only')
     sub.add_parser('notebook', help='open the earlier notebook-only terminal')
     sub.add_parser('plain', help='open the line-based session menu')
+    goal = sub.add_parser('goal', help='show or select the active goal notebook for this checkout')
+    select = goal.add_mutually_exclusive_group()
+    select.add_argument('--start', type=Path, metavar='PROBLEM_FILE')
+    select.add_argument('--clear', action='store_true')
     listing = sub.add_parser('list', help='list local investigations')
     listing.add_argument('--problems', action='store_true', help='include a short problem statement for each session as JSON')
     conf = sub.add_parser('config', help='inspect optional checkout-local defaults')
@@ -79,6 +84,8 @@ def parser():
         s = sub.add_parser(cmd, help=helptext)
         s.add_argument('session', type=name)
         if cmd == 'run':
+            s.add_argument('--goal-turn', action='store_true', help='use at most one round of swarm calls')
+            s.add_argument('--follow-up', type=Path, help='save a user direction for this goal turn')
             s.add_argument('--publish-history', action='store_true', help='enable ongoing publication for this connected session')
         if cmd == 'show':
             fmt = s.add_mutually_exclusive_group()
@@ -97,6 +104,32 @@ def lock(folder):
         except BlockingIOError:
             raise SystemExit('Another writer owns this session. Use show to inspect it.')
         yield
+
+
+def select_goal(args):
+    profile = SESSIONS.parent / 'pi'
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pointer = profile / 'active-goal'
+    with lock(profile):
+        if args.clear:
+            pointer.unlink(missing_ok=True)
+        if args.start is not None:
+            if pointer.exists():
+                raise SystemExit('A goal is already selected. Use /goal to inspect it or /goal clear to start another.')
+            session = 'goal-' + uuid.uuid4().hex
+            with redirect_stdout(io.StringIO()):
+                main(['init', session, '--problem', str(args.start), '--mode', 'swarm'])
+            tmp = pointer.with_suffix('.tmp')
+            tmp.write_text(session)
+            tmp.replace(pointer)
+        if not pointer.exists():
+            return None
+        session = name(pointer.read_text())
+        path = SESSIONS / session / 'archive.sqlite'
+        if not path.is_file():
+            raise SystemExit('Goal notebook is missing. Use /goal clear to select a new one.')
+        with closing(archive.connect(path)) as db:
+            return dict(session=session, problem=archive.config(db)['problem'])
 
 
 def summary(db):
@@ -168,6 +201,9 @@ def main(argv=None):
         return 0
     if args.cmd in ('models', 'login'):
         return subprocess.call(['node', str(runtime.BRIDGE), args.cmd], cwd=runtime.ROOT, env=runtime.environment())
+    if args.cmd == 'goal':
+        print(archive.pack(select_goal(args)))
+        return 0
     if args.cmd == 'list':
         paths = sorted(SESSIONS.glob('*/archive.sqlite'))
         if args.problems:
@@ -277,6 +313,26 @@ def main(argv=None):
                     db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
                 print('Lifetime attempt budget:', cfg['calls'])
                 return 0
+            turn_limit = None
+            if args.follow_up is not None and not args.goal_turn:
+                raise SystemExit('--follow-up requires --goal-turn.')
+            if args.goal_turn:
+                cfg = archive.config(db)
+                pointer = SESSIONS.parent / 'pi' / 'active-goal'
+                if cfg['mode'] != 'swarm' or not pointer.is_file() or pointer.read_text() != args.session:
+                    raise SystemExit('The selected goal changed. Use /goal to see the current objective.')
+                turn_limit = cfg['lanes']
+                used = db.execute('SELECT count(*) FROM attempts').fetchone()[0]
+                if used >= cfg['calls']:
+                    raise SystemExit(f'Goal budget exhausted. Use /delta-extend {args.session} N, then send your follow-up.')
+                if args.follow_up is not None:
+                    with args.follow_up.open('rb') as f:
+                        raw = f.read(4097)
+                    if not raw.strip() or len(raw) > 4096:
+                        raise SystemExit('Follow-ups must contain 1..4096 bytes of nonempty UTF-8 text.')
+                    cfg.setdefault('goal_updates', []).append(raw.decode('utf-8'))
+                    with db:
+                        db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
             if args.publish_history:
                 cfg = archive.config(db)
                 if not cfg.get('schubert_archive'):
@@ -286,11 +342,11 @@ def main(argv=None):
                     with db:
                         db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
             print(f"Running {args.session} in {archive.config(db)['mode']} mode.", flush=True)
-            reason = asyncio.run(runtime.run(db))
+            reason = asyncio.run(runtime.run(db, turn_limit=turn_limit))
             if reason:
                 print('Stopped:', reason, file=sys.stderr)
                 return 1
-            print('Budget complete. Inspect with: ./delta-math show', args.session)
+            print('Turn complete.' if args.goal_turn else 'Budget complete.', 'Inspect with: ./delta-math show', args.session)
             return 0
 
 

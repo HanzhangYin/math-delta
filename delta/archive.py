@@ -191,6 +191,9 @@ def prompt(c, lane, memory):
     if c['lab'] is not None:
         from lab.oracle import GUIDE
         guide = GUIDE
+    question = 'Question:\n' + c['problem']
+    if c.get('goal_updates'):
+        question += '\nRecent user directions for this same goal, oldest first: ' + pack(c['goal_updates'][-3:])
     return '\n'.join([
         'Investigate the mathematical question below. Seek a result that can be checked or extended.',
         'Choose your own approach. Give definitions and hypotheses. Try to break your strongest claim.',
@@ -212,5 +215,5 @@ def prompt(c, lane, memory):
         ('Search the Schubert history with query {"op":"history","words":"mechanism, source name or terms"}. '
          'Add "evidence":true only for experiment pointers. Read recorded corrections before using an older claim. '
          'The result appears on your next attempt.') if c.get('schubert_archive') else '',
-        'Question:\n' + c['problem'], guide,
+        question, guide,
         'Search trajectory: ' + str(lane) + '. Archived notes (possibly none):', pack([excerpt(m) for m in memory])])

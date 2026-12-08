@@ -2,7 +2,7 @@
 import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,29 +26,44 @@ function cli(args, signal) {
 	});
 }
 
-async function createNotebook(name, mode, problem, calls) {
+async function withProblemFile(problem, action) {
 	const dir = await mkdtemp(join(tmpdir(), "delta-question-"));
 	try {
 		const path = join(dir, "question.txt");
 		await writeFile(path, problem, { mode: 0o600 });
-		await cli(["init", name, "--mode", mode, "--problem", path, ...(calls ? ["--calls", calls] : [])]);
+		return await action(path);
 	} finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+function createNotebook(name, mode, problem, calls) {
+	return withProblemFile(problem, path =>
+		cli(["init", name, "--mode", mode, "--problem", path, ...(calls ? ["--calls", calls] : [])]));
 }
 
 export function notebooks(pi, publishSettings) {
 	const marker = new URL("../.delta/pi/swarm-enabled", import.meta.url);
-	let swarmEnabled = false;
+	let mode;
+	let goal;
 	let setting;
-	function setSwarm(enabled, ctx) {
+	function modeStatus(ctx) {
+		setting.currentValue = mode;
+		const title = goal ? clean(goal.problem).replace(/\s+/g, " ").slice(0, 70) : "enter an objective";
+		ctx.ui.setStatus("delta-mode", (mode === "Goal swarm" ? mode + " · " + title : mode) + " · /settings");
+	}
+	function setMode(value, ctx) {
+		const temp = new URL(marker.href + "." + randomUUID());
 		try {
-			if (enabled) writeFileSync(marker, "", { flag: "a", mode: 0o600 });
-			else rmSync(marker, { force: true });
-			swarmEnabled = enabled;
+			if (value === "Chat") rmSync(marker, { force: true });
+			else {
+				// An empty marker is the original one-question swarm preference.
+				writeFileSync(temp, value === "Swarm" ? "" : value, { mode: 0o600 });
+				renameSync(temp, marker);
+			}
+			mode = value;
 		} catch (error) {
-			ctx.ui.notify("Could not save swarm mode: " + clean(error.message), "error");
-		}
-		setting.currentValue = swarmEnabled ? "On" : "Off";
-		ctx.ui.setStatus("delta-mode", "Swarm " + setting.currentValue.toLowerCase() + " · /settings");
+			ctx.ui.notify("Could not save research mode: " + clean(error.message), "error");
+		} finally { rmSync(temp, { force: true }); }
+		modeStatus(ctx);
 	}
 	const list = async (signal) => JSON.parse(await cli(["list", "--problems"], signal));
 	const overview = async (name, signal) => {
@@ -57,18 +72,24 @@ export function notebooks(pi, publishSettings) {
 	};
 	const status = (ctx, n) => ctx.ui.setStatus("delta", n
 		? clean(`Delta · ${n.session} · ${n.mode} · ${n.used}/${n.calls} calls`) : undefined);
-	pi.on("session_start", (_event, ctx) => {
-		swarmEnabled = existsSync(marker);
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			mode = readFileSync(marker, "utf8") === "Goal swarm" ? "Goal swarm" : "Swarm";
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
+			mode = "Chat";
+		}
 		setting = {
-			id: "delta-swarm-mode",
-			label: "Swarm mode",
-			description: "Send each text question to a new budgeted research swarm. Off uses Delta chat.",
-			currentValue: swarmEnabled ? "On" : "Off",
-			values: ["Off", "On"],
-			onChange: value => setSwarm(value === "On", ctx),
+			id: "delta-research-mode",
+			label: "Research mode",
+			description: "Chat normally, start a swarm per question, or keep one goal across messages.",
+			currentValue: mode,
+			values: ["Chat", "Swarm", "Goal swarm"],
+			onChange: value => setMode(value, ctx),
 		};
 		publishSettings([setting]);
-		ctx.ui.setStatus("delta-mode", "Swarm " + setting.currentValue.toLowerCase() + " · /settings");
+		goal = JSON.parse(await cli(["goal"]));
+		modeStatus(ctx);
 		status(ctx);
 	});
 	pi.registerTool({
@@ -128,15 +149,29 @@ export function notebooks(pi, publishSettings) {
 			await running.done;
 		}
 	});
-	function startRun(name, ctx, problem) {
+	function startRun(name, ctx, problem, goalTurn = false) {
 		if (running) throw new Error("A research run is active in this chat.");
 		const controller = new AbortController();
 		const done = (async () => {
-			if (problem) await createNotebook(name, "swarm", problem);
+			let followUp;
+			if (goalTurn) {
+				if (goal) {
+					followUp = problem;
+				} else {
+					goal = JSON.parse(await withProblemFile(problem, path => cli(["goal", "--start", path])));
+					modeStatus(ctx);
+				}
+				name = goal.session;
+			} else if (problem) {
+				await createNotebook(name, "swarm", problem);
+			}
 			const n = await overview(name, controller.signal);
-			ctx.ui.setStatus("delta", clean(`Running ${name} · ${n.mode} · up to ${n.calls - n.used} more calls · /delta-stop`));
+			ctx.ui.setStatus("delta", clean(`Running ${name} · ${n.mode} · /delta-stop`));
 			try {
-				await cli(["run", name], controller.signal);
+				const args = ["run", name];
+				if (goalTurn) args.push("--goal-turn");
+				if (followUp) await withProblemFile(followUp, path => cli([...args, "--follow-up", path], controller.signal));
+				else await cli(args, controller.signal);
 			} finally {
 				await inspect(name, ctx);
 			}
@@ -146,21 +181,35 @@ export function notebooks(pi, publishSettings) {
 
 	pi.on("input", (event, ctx) => {
 		const problem = event.text.trim();
-		if (!swarmEnabled || event.source !== "interactive" || problem.startsWith("/") || problem.startsWith("!")) {
+		if (mode === "Chat" || event.source !== "interactive" || problem.startsWith("/") || problem.startsWith("!")) {
 			return { action: "continue" };
 		}
 		if (event.images?.length) {
-			ctx.ui.notify("Swarm accepts text. Switch swarm off in /settings to send an image in chat.", "warning");
+			ctx.ui.notify("Swarm accepts text. Select Chat in /settings to send an image in chat.", "warning");
 		} else if (running) {
 			ctx.ui.notify("A swarm is running. Wait for its notes or use /delta-stop.", "warning");
+		} else if (problem && mode === "Goal swarm") {
+			startRun(undefined, ctx, problem, true);
 		} else if (problem) {
 			startRun("swarm-" + randomUUID().slice(0, 8), ctx, problem);
 		}
 		return { action: "handled" };
 	});
 	command("swarm", "Toggle swarm mode, or investigate one question with /swarm QUESTION", (problem, ctx) => {
-		if (!problem) return setSwarm(!swarmEnabled, ctx);
+		if (!problem) return setMode(mode === "Swarm" ? "Chat" : "Swarm", ctx);
 		startRun("swarm-" + randomUUID().slice(0, 8), ctx, problem);
+	});
+	command("goal", "Show the active goal, start one with /goal OBJECTIVE, or detach it with /goal clear", async (text, ctx) => {
+		if (running) throw new Error("Wait for this run or use /delta-stop.");
+		goal = JSON.parse(await cli(text === "clear" ? ["goal", "--clear"] : ["goal"]));
+		modeStatus(ctx);
+		if (!text || text === "clear") {
+			ctx.ui.notify(goal ? clean(goal.session + " · " + goal.problem) : "No active goal. Use /goal OBJECTIVE.", "info");
+			return;
+		}
+		if (goal) throw new Error("A goal is already active. Select Goal swarm to continue it, or use /goal clear.");
+		setMode("Goal swarm", ctx);
+		if (mode === "Goal swarm") startRun(undefined, ctx, text, true);
 	});
 	command("delta-run", "Start or resume research: /delta-run NAME", (name, ctx) => startRun(name, ctx));
 	command("delta-stop", "Interrupt this chat's active research run", async (_args, ctx) => {
