@@ -7,9 +7,18 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { KindName } from "@earendil-works/p4/v1";
+import { ids } from "@earendil-works/p4/v1/testing";
 import "@earendil-works/p4/v1";
 import type { HostedThingProps } from "../thing-page.ts";
-import { orderParty, orderThing, orderWorkspace, type WorkspaceFacts, workspaceChoices } from "../view-order.ts";
+import {
+	openedView,
+	orderParty,
+	orderThing,
+	orderWorkspace,
+	type WorkspaceFacts,
+	workspaceChoices,
+} from "../view-order.ts";
 import {
 	type HostedEntry,
 	type PersonEntry,
@@ -21,7 +30,7 @@ import {
 /** A view entry with `view` as its id. */
 function entry<P>(view: string, nests = true): HostedEntry<P> {
 	return {
-		view,
+		view: ids.view(view),
 		title: { namespace: "test", key: view, params: [] },
 		View: () => null,
 		route: undefined,
@@ -31,14 +40,14 @@ function entry<P>(view: string, nests = true): HostedEntry<P> {
 }
 
 /** A workspace view entry with `view` as its id, offered on `kinds` (none: every kind). */
-function workspaceEntry(view: string, kinds?: readonly string[], nests = true): WorkspaceEntry {
+function workspaceEntry(view: string, kinds?: readonly KindName[], nests = true): WorkspaceEntry {
 	return { ...entry<never>(view, nests), kinds } as WorkspaceEntry;
 }
 
 const ADMIN = workspaceEntry("test.solo", undefined, false);
 const WIDE = workspaceEntry("test.wide");
-const FOR_KIND = workspaceEntry("test.for-kind", ["test.kind"]);
-const ELSEWHERE = workspaceEntry("test.elsewhere", ["test.other"]);
+const FOR_KIND = workspaceEntry("test.for-kind", [ids.kind("test.kind")]);
+const ELSEWHERE = workspaceEntry("test.elsewhere", [ids.kind("test.other")]);
 const OWN = { ...entry<never>("test.own"), kinds: undefined } as WorkspaceEntry;
 
 /** The all-workspace views `entries`, as the registry composes them. */
@@ -51,7 +60,7 @@ function facts(over: Partial<WorkspaceFacts> = {}): WorkspaceFacts {
 	return {
 		asked: undefined,
 		opensWith: null,
-		kind: "test.kind",
+		kind: ids.kind("test.kind"),
 		wide: wideOf([ADMIN, WIDE, FOR_KIND, ELSEWHERE]),
 		own: [OWN],
 		...over,
@@ -83,6 +92,18 @@ describe("the order of a workspace at the page level", () => {
 	});
 });
 
+describe("a workspace opening with an app", () => {
+	it("chooses no view of its own: the order falls back as with none chosen", () => {
+		const app = openedView({ kind: "app", app: ids.view("test.app") });
+		assert.equal(app, null);
+		assert.equal(openedView({ kind: "view", view: ids.view("test.solo") }), "test.solo");
+		assert.deepEqual(
+			picked(orderWorkspace(facts({ opensWith: app }), "page")),
+			picked(orderWorkspace(facts(), "page")),
+		);
+	});
+});
+
 describe("the order inside a host", () => {
 	it("skips a view that never nests at every step", () => {
 		const admin = facts({ asked: "test.solo", opensWith: "test.solo", own: [ADMIN, OWN] });
@@ -106,7 +127,7 @@ describe("the View menu's list", () => {
 });
 
 describe("the order of a thing", () => {
-	const own = entry<HostedThingProps>("notes.notes");
+	const own = entry<HostedThingProps>("p4.notes.notes");
 	const other = entry<HostedThingProps>("notes.full");
 	const shared = entry<HostedThingProps>("machines.status");
 
@@ -114,7 +135,7 @@ describe("the order of a thing", () => {
 		const thing = { asked: "machines.status", opensWith: "notes.full", own: [own, other], shared: [shared] };
 		assert.equal(picked(orderThing(thing)), "machines.status");
 		assert.equal(picked(orderThing({ ...thing, asked: undefined })), "notes.full");
-		assert.equal(picked(orderThing({ ...thing, asked: undefined, opensWith: null })), "notes.notes");
+		assert.equal(picked(orderThing({ ...thing, asked: undefined, opensWith: null })), "p4.notes.notes");
 		assert.equal(
 			picked(orderThing({ asked: undefined, opensWith: null, own: [], shared: [shared] })),
 			"machines.status",

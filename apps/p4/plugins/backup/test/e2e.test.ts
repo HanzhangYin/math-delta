@@ -19,7 +19,9 @@ import {
 	BACKGROUND_CONTEXT as context,
 	type Host,
 	type P4Principal,
+	type SessionId,
 	SessionWorkspace,
+	sessionOf,
 	sqliteBackend,
 	ThisDevice,
 	until,
@@ -27,18 +29,23 @@ import {
 	withTicks,
 } from "@earendil-works/p4/v1";
 import { FileSystemSyncRemote, makeWorkspace, NodeExecutionEnv, Things } from "@earendil-works/p4/v1/server";
-import { type TestServer, testServer } from "@earendil-works/p4/v1/testing";
+import { ids, owner as machineOwner, type TestServer, testServer } from "@earendil-works/p4/v1/testing";
 import { BackupProbe } from "../../../test/plugins/backup-probe/contract.ts";
 import { eventually, within } from "../../../test/until.ts";
-import { ThingsStore } from "../../things/contract.server.ts";
 import { BackupsList, type TargetChoice } from "../contract.ts";
-import { oneOf } from "./backup-world.ts";
+import { backupOf, oneOf } from "./backup-world.ts";
+
+/**
+ * The guard of a case whose work is builds, CPU-bound: its reload builds and applies the plugin: 41-117 s in the gates
+ * (median 74) (ERNDL-1516; ERNDL-1515 would cut the work). A hang still fails it.
+ */
+const BUILDS = { timeout: 600_000 };
 
 /** The probe plugin: a session worker's writer. */
 const PROBE = fileURLToPath(new URL("../../../test/plugins/backup-probe/", import.meta.url));
 
 /** Who makes the tests' sessions. */
-const BY = { kind: "plugin", plugin: "p4-test-backup-probe" } as const;
+const BY = { kind: "plugin", plugin: ids.plugin("p4-test-backup-probe") } as const;
 
 describe("whether the Pi is backed up", () => {
 	it("is kept across a restart", async () => {
@@ -54,21 +61,21 @@ describe("whether the Pi is backed up", () => {
 			assert.equal(await asOwner(t, async (backup) => backup.enabled.value), true);
 			// The target and its id: sessions keep their upload bookmarks by it.
 			assert.deepEqual(await asOwner(t, async (backup) => backup.target.value), chosen);
-			assert.deepEqual(chosen, { id: chosen?.id, ...target });
+			assert.deepEqual(chosen, { target: chosen?.target, ...target });
 		} finally {
 			await t.close(context);
 			await rm(dir, { recursive: true, force: true });
 		}
 	});
 
-	it("is kept through a reload of the plugin while the owner holds it", async () => {
+	it("is kept through a reload of the plugin while the owner holds it", BUILDS, async () => {
 		// A copy of the built-in plugins, so the test can edit the backup plugin as a person would.
 		const dir = await mkdtemp(join(tmpdir(), "p4-backup-reload-"));
 		const builtIn = join(dir, "built-in");
 		await cp(fileURLToPath(new URL("../../", import.meta.url)), builtIn, { recursive: true });
 		const t = await testServer({ builtIn }, context);
 		try {
-			const client = await t.client(await ownerOf(t), context);
+			const client = await t.client(await machineOwner(t, context), context);
 			const backup = await held(t, client);
 			await backup.setEnabled(true, context);
 			const target = await folderTarget(t, join(dir, "backups"));
@@ -113,13 +120,13 @@ describe("a session's backup", () => {
 				(names) => names.length > 0,
 			);
 			assert.ok(slots.length > 0);
-			const owner = await t.client(await ownerOf(t), context);
+			const owner = await t.client(await machineOwner(t, context), context);
 			const pi = await (await t.host.get(Things, {}, context)).pi({}, context);
-			const thing = await oneOf(t, BackupKind.name);
+			const backup = backupOf(await oneOf(t, BackupKind.name));
 			const synced = await eventually(
 				() =>
 					owner.root(async (ctx) => {
-						const list = await ctx.get(BackupsList, { workspace: pi, thing, view: "e2e", state: "synced" });
+						const list = await ctx.get(BackupsList, { workspace: pi, backup, screen: "e2e", state: "synced" });
 						return (await list.list.watch(ctx)).value.rows.map((row) => row.session);
 					}, context),
 				(sessions) => sessions.includes(session),
@@ -157,7 +164,7 @@ describe("the catch-up", () => {
 		const first = await testServer({ plugins: [PROBE] }, context);
 		let t = first;
 		try {
-			const sessions: string[] = [];
+			const sessions: SessionId[] = [];
 			for (const name of ["one", "two", "three"]) {
 				const session = await newSession(t, name);
 				await write(t, session, 1);
@@ -170,7 +177,7 @@ describe("the catch-up", () => {
 			await asOwner(t, (backup, ctx) => backup.setTarget(choice, ctx));
 			await asOwner(t, (backup, ctx) => backup.setEnabled(true, ctx));
 			// Finished slots only: one being written is a `.tmp` file until it is complete.
-			const slotsOf = async (session: string) =>
+			const slotsOf = async (session: SessionId) =>
 				(await readdir(join(target, session, "slots")).catch(() => [] as string[])).filter((name) =>
 					name.endsWith(".json"),
 				);
@@ -191,12 +198,6 @@ describe("the catch-up", () => {
 	});
 });
 
-/** The owner of `t`'s Pi, as a principal. */
-async function ownerOf(t: TestServer): Promise<P4Principal> {
-	const { person, name } = await (await t.host.get(ThingsStore, {}, context)).machineOwner({}, context);
-	return { kind: "person", id: person, name };
-}
-
 /** The backup thing as its Manage holder holds it: every member. */
 type Managed = WithTicks<typeof BackupKind.contract, ["manage"]>;
 
@@ -215,7 +216,7 @@ async function held(t: TestServer, client: Host<P4Principal>): Promise<Managed> 
 
 /** Runs `fn` with the backup thing held by the owner through a client of their own. */
 async function asOwner<T>(t: TestServer, fn: (backup: Managed, context: Context) => Promise<T>): Promise<T> {
-	const client = await t.client(await ownerOf(t), context);
+	const client = await t.client(await machineOwner(t, context), context);
 	try {
 		return await fn(await held(t, client), context);
 	} finally {
@@ -230,16 +231,17 @@ async function folderTarget(t: TestServer, path: string): Promise<TargetChoice> 
 }
 
 /** Makes session `name` in Pi, as the test's own server code; its id. */
-async function newSession(t: TestServer, name: string): Promise<string> {
+async function newSession(t: TestServer, name: string): Promise<SessionId> {
 	return t.host.root(async (ctx) => {
 		const things = await ctx.get(Things, {});
 		const pi = await things.pi({}, ctx);
 		const input = { model: null, location: null };
-		return (await makeWorkspace(things, SessionWorkspace, { workspace: pi, name, input, by: BY }, ctx)).workspace;
+		const made = await makeWorkspace(things, SessionWorkspace, { workspace: pi, name, input, by: BY }, ctx);
+		return sessionOf(made.workspace);
 	}, context);
 }
 
 /** Commits row `n` to session `session`'s store, through its worker (started for it). */
-async function write(t: TestServer, session: string, n: number): Promise<void> {
+async function write(t: TestServer, session: SessionId, n: number): Promise<void> {
 	await t.host.root(async (ctx) => (await ctx.get(BackupProbe, { session })).write(n, ctx), context);
 }

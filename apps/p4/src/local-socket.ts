@@ -10,7 +10,7 @@
 // holder's file cannot both win, and there is no moment without a socket at the path. A release removes the file only
 // while it is still its own (same inode). On Linux and Android the guard is an abstract socket, which any local user
 // can hold: the wait for it has a deadline and says so, never takes the socket (the file stays in the private
-// directory). Elsewhere it is a file in the temporary directory (ERNDL-1059). A taker killed between its listen and its
+// directory). Elsewhere it is a flock in a per-user directory (ERNDL-1059). A taker killed between its listen and its
 // rename leaves its temporary file (a dot-file with a random name) in the data directory: inert (nobody listens on
 // it, nobody takes it, it grants nothing) and left there, never swept by name: another starter's live temporary file
 // looks the same.
@@ -25,6 +25,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import { processLock } from "@earendil-works/chord/workers/child";
+import type { EpochMs } from "./api/v1/ids.ts";
 
 /** A held socket: `release` closes it and removes its file (the process's exit does too). */
 export type HeldSocket = { release(): Promise<void> };
@@ -50,8 +51,8 @@ export type ServerStatus =
 			readonly workers: readonly number[];
 			readonly port: number;
 			readonly version: string;
-			/** When it listened, in ms since the epoch. */
-			readonly startedAt: number;
+			/** When it listened. */
+			readonly startedAt: EpochMs;
 	  };
 
 /** What the server answers a `command`, or a request it does not know. */
@@ -239,7 +240,7 @@ async function placed(
 	const temporary = join(dirname(path), `.${randomBytes(9).toString("base64url")}`);
 	await listen(server, temporary);
 	try {
-		// A crash while it is held leaves the guard free (the kernel owns it on Linux and Android) and at most the
+		// A crash while it is held leaves the guard free (the kernel owns it) and at most the
 		// temporary file, which nobody takes (left there: see the header).
 		const guard = await guardOf(path, context);
 		try {

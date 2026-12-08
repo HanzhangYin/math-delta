@@ -1,10 +1,11 @@
-// The secrets server facet: VaultV1's owner and the built-in file vault's make-time provisioning and backend; the file
+// The secrets server facet: VaultV1's owner and the built-in file vault's make-time provisioning and custody; the file
 // vault, the kind's one thing, is fixed in Pi (target §3's `one`).
 
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, type TestContext } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
@@ -15,6 +16,7 @@ import {
 	until,
 } from "@earendil-works/p4/v1";
 import { OneThing, type ServerRuntime as Runtime, Secrets, ServerRuntime } from "@earendil-works/p4/v1/server";
+import { ids } from "@earendil-works/p4/v1/testing";
 import { eventually, within } from "../../../test/until.ts";
 import { ThingsStore } from "../../things/contract.server.ts";
 import { refused } from "../../things/test/kind-server.ts";
@@ -22,12 +24,14 @@ import { Board } from "../../things/test/kinds.ts";
 import { type World, world } from "../../things/test/world.ts";
 import { FileVaultKind } from "../contract.ts";
 import { EncryptedValueStore } from "../encrypted-value-store.ts";
-import { fileVaultKeyPath } from "../file-vault.ts";
+import { FileVaultCustodian, fileVaultKeyPath } from "../file-vault.ts";
+import { messages } from "../messages.ts";
+import { secretsPlugin } from "../plugin.ts";
 import secretsServer from "../server.ts";
-import { SECRET_KEY_BYTES, VaultBackends } from "../vault-backends.ts";
+import { SECRET_KEY_BYTES } from "../vault-backends.ts";
 
-const SECRETS: PluginFacet<P4Principal> = { name: "@earendil-works/p4-secrets", facet: secretsServer };
-const BY = { kind: "plugin", plugin: "test" } as const;
+const SECRETS: PluginFacet<P4Principal> = { name: "p4.secrets", facet: secretsServer };
+const BY = { kind: "plugin", plugin: ids.plugin("test.maker") } as const;
 
 function runtime(dataDir: () => string): PluginFacet<P4Principal> {
 	return {
@@ -53,7 +57,7 @@ async function testWorld(t: TestContext, dataDir: () => string): Promise<World> 
 }
 
 describe("the secrets server facet", () => {
-	it("seeds the fixed file vault and contributes its backend", async (t) => {
+	it("seeds the fixed file vault and makes its key available to the file custodian", async (t) => {
 		const root = await mkdtemp(join(tmpdir(), "p4-secrets-server-"));
 		t.after(() => rm(root, { recursive: true, force: true }));
 		const dataDir = join(root, "data");
@@ -61,7 +65,7 @@ describe("the secrets server facet", () => {
 		const running = await testWorld(t, () => dataDir);
 
 		// The production facet serves its private encrypted-value store before public Secrets operations begin using it.
-		await running.host.get(EncryptedValueStore, {}, context);
+		const values = await running.host.get(EncryptedValueStore, {}, context);
 
 		// Secrets maintains the built-in file vault as its one canonical thing.
 		const one = await running.host.get(OneThing, { kind: FileVaultKind.name }, context);
@@ -74,19 +78,90 @@ describe("the secrets server facet", () => {
 		assert.ok(keyFile.isFile());
 		assert.equal(keyFile.mode & 0o7777, 0o600);
 
-		const backends = await running.host.registry(VaultBackends, context);
-		const backend = backends.value.get(FileVaultKind.name)?.value;
-		assert.ok(backend);
-		// The committed vault's backend supplies the required encryption-key size in caller-owned memory.
-		const key = await backend.activeKey(vault, context);
+		const custodian = new FileVaultCustodian(() => dataDir);
+		// The committed vault's custodian supplies the required encryption-key size in caller-owned memory.
+		const active = await values.custody({}, context);
+		assert.ok(active !== null, "the committed vault has no registered fingerprint");
+		assert.equal(active.vault, vault);
+		const key = await custodian.loadKey(active.vault, active.fingerprint, context);
 		try {
-			assert.equal(key.value.length, SECRET_KEY_BYTES);
+			assert.equal(key.length, SECRET_KEY_BYTES);
 		} finally {
-			key.value.fill(0);
+			key.fill(0);
 		}
 	});
 
-	it("keeps the file vault fixed in Pi: its last link can't be removed, so it and its key stay", async (t) => {
+	it("reuses published custody when a crash interrupts the vault Thing make", async (t) => {
+		const root = await mkdtemp(join(tmpdir(), "p4-secrets-custody-make-"));
+		t.after(() => rm(root, { recursive: true, force: true }));
+		const dataDir = join(root, "data");
+		await mkdir(dataDir, { mode: 0o700 });
+		const path = join(root, "original.sqlite");
+		const crashed = join(root, "crashed.sqlite");
+		const base = runtime(() => dataDir);
+		// Initialize the Things store before observing the next host's custody publication.
+		const initial = await world(context, [base], { at: path });
+		await initial.host.get(ThingsStore, {}, context);
+		await initial.close(context);
+
+		const published = Promise.withResolvers<void>();
+		const exec = DatabaseSync.prototype.exec;
+		const gate = t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+			exec.call(this, sql);
+			if (sql !== "COMMIT") return;
+			using database = new DatabaseSync(path, { readOnly: true });
+			const custody = database
+				.prepare(
+					"SELECT 1 FROM chord_documents WHERE owner = 'p4.secrets.encrypted-value-store' AND kind = 'p4.secrets.vault-custody'",
+				)
+				.get();
+			if (custody === undefined) return;
+			gate.mock.restore();
+			assert.equal(
+				database.prepare('SELECT 1 FROM "p4.things.store:p4.things.things" WHERE kind = ?').get(FileVaultKind.name),
+				undefined,
+			);
+			database.exec(`VACUUM INTO '${crashed.replaceAll("'", "''")}'`);
+			published.resolve();
+		});
+		const running = await world(context, [base, SECRETS], { at: path });
+		t.after(() => running.close(context));
+		const one = await running.host.get(OneThing, { kind: FileVaultKind.name }, context);
+		await published.promise;
+		const original = await until(one.thing, (thing) => thing !== "", within("the original vault Thing", context));
+		const active = await (await running.host.get(EncryptedValueStore, {}, context)).custody({}, context);
+		assert.ok(active !== null);
+		assert.equal(active.vault, original);
+		await running.close(context);
+
+		const next = await world(context, [base, SECRETS], { at: crashed });
+		try {
+			const one = await next.host.get(OneThing, { kind: FileVaultKind.name }, context);
+			const seeded = await until(one.thing, (thing) => thing !== "", within("the reseeded vault Thing", context));
+			assert.notEqual(seeded, original, "the snapshot already contained the original vault Thing");
+			const values = await next.host.get(EncryptedValueStore, {}, context);
+			assert.deepEqual(await values.custody({}, context), active);
+			const things = await next.host.get(ThingsStore, {}, context);
+			const thing = await things.make(
+				{ kind: Board.name, workspace: await things.pi({}, context), name: "Owner", input: {}, by: BY },
+				context,
+			);
+			const secrets = await next.host.get(Secrets, {}, context);
+			const token = await secrets.put({ thing, value: Uint8Array.of(1) }, context);
+			assert.equal((await values.read({ thing, token }, context))?.vault, original);
+			const opened = await secrets.get({ thing, token }, context);
+			try {
+				assert.ok(opened.length === 1 && opened[0] === 1, "the recovered value changed");
+			} finally {
+				opened.fill(0);
+			}
+			await assert.rejects(lstat(fileVaultKeyPath(dataDir, seeded)), { code: "ENOENT" });
+		} finally {
+			await next.close(context);
+		}
+	});
+
+	it("keeps the file vault fixed in Pi: it can't be removed, so it and its key stay", async (t) => {
 		const root = await mkdtemp(join(tmpdir(), "p4-secrets-server-"));
 		t.after(() => rm(root, { recursive: true, force: true }));
 		const dataDir = join(root, "data");
@@ -95,12 +170,9 @@ describe("the secrets server facet", () => {
 		const one = await running.host.get(OneThing, { kind: FileVaultKind.name }, context);
 		const vault = await until(one.thing, (thing) => thing !== "", within("the file vault", context));
 		const things = await running.host.get(ThingsStore, {}, context);
-		const pi = (await things.workspaces.children.page({ parent: "" }, 1, context)).items[0]!.workspace;
+		const pi = (await things.workspaces.children.page({ parent: ids.workspace("") }, 1, context)).items[0]!.workspace;
 		// A kind's one thing is a fixed thing of Pi: nothing removes or deletes it, server code included.
-		for (const expect of [undefined, "remove", "delete"] as const) {
-			const asked = { workspace: pi, thing: vault, ...(expect === undefined ? {} : { expect }) };
-			await refused(things.unlink(asked, context), "invalid", "fixedStays");
-		}
+		await refused(things.remove({ workspace: pi, thing: vault }, context), "invalid", "fixedStays");
 		assert.equal(one.thing.value, vault);
 		one.release();
 		assert.deepEqual(
@@ -136,12 +208,14 @@ describe("the secrets server facet", () => {
 		assert.equal(running.rows("things").filter((row) => row.kind === FileVaultKind.name).length, 0);
 
 		const things = await running.host.get(ThingsStore, {}, context);
-		const pi = (await things.workspaces.children.page({ parent: "" }, 1, context)).items[0]!.workspace;
+		const pi = (await things.workspaces.children.page({ parent: ids.workspace("") }, 1, context)).items[0]!.workspace;
 		const thing = await things.make({ kind: Board.name, workspace: pi, name: "Thing", input: {}, by: BY }, context);
 		const secrets = await running.host.get(Secrets, {}, context);
 		await assert.rejects(secrets.put({ thing, value: Uint8Array.of(1) }, context), (error: unknown) => {
 			assert.ok(error instanceof PluginError);
-			assert.equal(error.code, "secrets.vault_failed");
+			assert.equal(error.code, secretsPlugin.id("vault-failed"));
+			assert.deepEqual(error.details, { message: messages.message("vaultFailed") });
+			assert.ok(!JSON.stringify({ message: error.message, details: error.details }).includes(unavailable));
 			return true;
 		});
 	});

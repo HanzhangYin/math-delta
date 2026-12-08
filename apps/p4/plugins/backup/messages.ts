@@ -1,13 +1,14 @@
 // The backup plugin's texts people see: the kind's title and its tick, the Settings part's texts, its refusals the
-// owner can cause, and why a target does not open.
+// owner can cause (a restore's among them), and why a target does not open.
 
-import { defineMessages, formatTime } from "@earendil-works/p4/v1";
+import { formatTime } from "@earendil-works/p4/v1";
+import { backupPlugin } from "./plugin.ts";
 
 /** How `since` shows when a session's state began: one options object, so one formatter per reader's language. */
 const WHEN: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
 
 /** The backup plugin's messages, by key. */
-export const messages = defineMessages("backup", {
+export const messages = backupPlugin.messages({
 	en: {
 		plugin: "Backup",
 		kindTitle: "Backup",
@@ -49,5 +50,8 @@ export const messages = defineMessages("backup", {
 		notAbsolute: (path: string) => `${path} is not a full path: start it at the top of the machine's file system.`,
 		insidePiData: "A backup may not go inside Pi's own data folder.",
 		noTarget: "Choose where backups go first.",
+		notNewPi: "This Pi is not new: a restore would replace what is in it.",
+		noBackupThere: (device: string) => `There is no backup of ${device} here.`,
+		restoring: "A restore is already under way.",
 	},
 });

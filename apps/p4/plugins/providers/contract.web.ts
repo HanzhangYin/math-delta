@@ -1,39 +1,113 @@
 // The providers plugin's page contract (target §14, §18; `/v1/web` re-exports it): the model picker's token (its
-// component is the web facet's, `model-picker.tsx`, so a live apply changes it on every open page) and the hooks that
-// feed it. `useSessionModels(session)` and `useNewSessionModels(workspace)` hold the session's or workspace's
-// provider list and each listed provider's `ModelProviderModels` through the page's held objects (one hold per
-// provider for the page, shared across sessions and components), and answer the rows in the list's order,
+// component is the web facet's, `model-picker.tsx`, so a live apply changes it on every open page), the hooks that feed
+// it, and whether a model can answer (`modelOffer`, which the picker draws by) with what a host says above its field
+// when none can (`useModelNotice`). `useSessionModels(session)` and `useNewSessionModels(workspace)` hold the session's
+// or workspace's provider list and each listed provider's `ModelProviderModels` through the page's held objects (one
+// hold per provider for the page, shared across sessions and components), and answer the rows in the list's order,
 // `undefined` while loading or denied.
 
 import type { Context, ModelChoice, Reference, Watchable } from "@earendil-works/p4/v1";
-import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/p4/v1";
-import { defineComponent, useHeld, useHeldAll, useWatch } from "@earendil-works/p4/v1/web";
+import { BACKGROUND_CONTEXT, type SessionId, type WorkspaceId, withCancel } from "@earendil-works/p4/v1";
+import { plugin, useHeld, useHeldAll, useMessages, useWatch } from "@earendil-works/p4/v1/web";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { type ModelInfo, ModelProviderModels, NewSessionModels, type ProviderRows, SessionModels } from "./contract.ts";
+import {
+	type ModelInfo,
+	ModelProviderModels,
+	NewSessionModels,
+	type ProviderId,
+	type ProviderRows,
+	SessionModels,
+} from "./contract.ts";
+import { messages } from "./messages.ts";
 
-/** What the picker takes: the model providers' rows (`undefined` while loading), the choice, and how to change it. */
+/** The plugin's names on the page: its component tokens. */
+const providersWeb = plugin("p4.providers");
+
+/**
+ * The model picker's look: `"field"`, Elanor's field triggers in a group, for a form; `"ghost"`, compact ghost triggers
+ * as the toolbar's own parts (no group: the toolbar, a flex row such as the composer's footer, lays them out).
+ */
+export type ModelPickerVariant = "field" | "ghost";
+
+/**
+ * What the picker takes: the model providers' rows (`undefined` while loading), the choice, how to change it, where the
+ * focus goes once a list closes, and its triggers' look.
+ */
 export type ModelPickerProps = {
 	readonly models: readonly ProviderRows[] | undefined;
 	readonly value: ModelChoice | null;
-	/** Without it the picker is a plain chip of text. */
+	/** Without it the choice is plain text. */
 	readonly onChange?: (choice: ModelChoice) => void;
+	/**
+	 * Where the focus goes when a list closes (a pick, Escape, its trigger) instead of the trigger, the new value
+	 * announced from the trigger (a composer's text; give it only off a touch screen, where focusing a text raises the
+	 * keyboard).
+	 */
+	readonly returnFocus?: () => void;
+	/**
+	 * `"field"` (the default) in a form, `"ghost"` in a toolbar (the composer's footer). A ghost picker draws nothing
+	 * when no model is offered and nothing is chosen, and a choice no longer offered plainly: its host says why above
+	 * its field (`useModelNotice`).
+	 */
+	readonly variant?: ModelPickerVariant;
 };
 
-/** The model picker (`model-picker.tsx`): a chip that opens a searchable list of the models, grouped by provider. */
-export const ModelPicker = defineComponent<ModelPickerProps>("providers.model-picker");
+/**
+ * The model picker (`model-picker.tsx`): the model and its thinking level, each a trigger naming itself and opening a
+ * list, the models searched and grouped by model provider. In a form, a group named "Model", which a caller captions
+ * and never makes a field's one control; in a toolbar (`"ghost"`), the toolbar's own parts (see `variant`).
+ */
+export const ModelPicker = providersWeb.component<ModelPickerProps>("model-picker");
+
+/** The model a choice names among the rows, with its provider's name. */
+export type OfferedModel = { readonly providerName: string; readonly model: ModelInfo };
+
+/** The model `choice` names among `models`, with its provider's name; `undefined`: not offered there. */
+export function offeredModel(models: readonly ProviderRows[], choice: ModelChoice): OfferedModel | undefined {
+	const row = models.find(({ provider }) => provider === choice.provider);
+	const model = row?.models.find((info) => info.model === choice.model);
+	return row === undefined || model === undefined ? undefined : { providerName: row.providerName, model };
+}
+
+/**
+ * Whether the choice is offered: `"offered"` (the choice is offered, or nothing is chosen and some model is there to
+ * choose), `"gone"` (the choice is no longer offered), `"none"` (nothing chosen, and no model offered at all).
+ */
+export type ModelOffer = "offered" | "gone" | "none";
+
+/** Whether `choice` is offered among `models` (see `ModelOffer`). */
+export function modelOffer(models: readonly ProviderRows[], choice: ModelChoice | null): ModelOffer {
+	if (choice === null) return models.some((row) => row.models.length !== 0) ? "offered" : "none";
+	return offeredModel(models, choice) === undefined ? "gone" : "offered";
+}
+
+/**
+ * What a host says above its field when `choice` can't answer among `models` (Max's Composer spec: a notice about a
+ * state, no ×, gone with the state): no model offered here, or the choice no longer offered, and that messages get no
+ * answer until that changes; `undefined` while either loads, or while the choice is offered or one can be chosen.
+ */
+export function useModelNotice(
+	models: readonly ProviderRows[] | undefined,
+	choice: ModelChoice | null | undefined,
+): string | undefined {
+	const { t } = useMessages(messages);
+	if (models === undefined || choice === undefined) return undefined;
+	if (choice === null) return modelOffer(models, null) === "none" ? t("noModelsNotice", t("noProviders")) : undefined;
+	return modelOffer(models, choice) === "gone" ? t("modelGone", choice.model) : undefined;
+}
 
 /** The models session `session`'s agent may use, as the picker takes them; `undefined` while loading or denied. */
-export function useSessionModels(session: string | undefined): readonly ProviderRows[] | undefined {
+export function useSessionModels(session: SessionId | undefined): readonly ProviderRows[] | undefined {
 	return useRows(useHeld(SessionModels, session === undefined ? undefined : { session }));
 }
 
 /** The models a new session's agents in `workspace` would get; `undefined` while loading or denied. */
-export function useNewSessionModels(workspace: string | undefined): readonly ProviderRows[] | undefined {
+export function useNewSessionModels(workspace: WorkspaceId | undefined): readonly ProviderRows[] | undefined {
 	return useRows(useHeld(NewSessionModels, workspace === undefined ? undefined : { workspace }));
 }
 
 /** No providers. */
-const NONE: readonly string[] = [];
+const NONE: readonly ProviderId[] = [];
 
 /** One provider's name and rows as followed (each `undefined` until its first frame). */
 type Followed = { readonly name: string | undefined; readonly models: readonly ModelInfo[] | undefined };
@@ -53,11 +127,11 @@ function useRows(
 	return useMemo(() => {
 		if (complete !== true) return undefined;
 		const rows: ProviderRows[] = [];
-		for (const [at, id] of providers.entries()) {
+		for (const [at, provider] of providers.entries()) {
 			const ref = refs[at];
 			const now = ref === undefined ? undefined : followed.get(ref);
 			if (now?.name === undefined || now.models === undefined) return undefined;
-			rows.push({ id, providerName: now.name, models: now.models as ModelInfo[] });
+			rows.push({ provider, providerName: now.name, models: now.models as ModelInfo[] });
 		}
 		return rows;
 	}, [complete, providers, refs, followed]);

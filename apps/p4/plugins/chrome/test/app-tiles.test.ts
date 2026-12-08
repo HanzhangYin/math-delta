@@ -2,11 +2,14 @@
 // drawing the page and, at home, the one home resolves to: at home the global apps, then the anchored apps' roots the
 // reader reaches; on a path the apps at their roots there first; each tile names the app and, for an anchored app, the
 // workspace it opens, and is a link to where the switcher's entry goes (a plain click navigates on the page); a guest
-// gets her own reach. Desktop and phone. Skipped without `P4_BROWSER_TESTS=1` and `CHROMIUM_BIN`.
+// gets her own reach; under a framing host's link base each tile's `href` is under it. Desktop and phone. Skipped
+// without `P4_BROWSER_TESTS=1` and `CHROMIUM_BIN`.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BROWSER_SKIP, DESKTOP, type OpenedPage, PHONE } from "@earendil-works/p4/v1/testing";
+import { hrefIs } from "../../../test/plugins/framing-host/href-is.ts";
+import { LINK_BASE } from "../../../test/plugins/framing-host/link-base.ts";
 import { at, chromePage, pathTo } from "./chrome-page.ts";
 
 /** The tiles, `<app>@<root>` (a global app with no root). */
@@ -20,8 +23,8 @@ async function tiles(page: OpenedPage, expected: string): Promise<void> {
 }
 
 /**
- * The test plugin drawing the tiles, and a second global app (the test app's `test-app.global` is home's, left out at
- * home as the switcher leaves it out).
+ * The test plugin drawing the tiles, and a second global app (the test app's `p4-test-app.global` is home's, left out
+ * at home as the switcher leaves it out).
  */
 const PLUGINS = ["test/plugins/test-tiles", "test/plugins/test-home"];
 
@@ -33,8 +36,8 @@ describe("the app tiles", { skip: BROWSER_SKIP }, () => {
 			await chromePage(
 				"anna",
 				async (page, { pi, A, N }) => {
-					await page.open("/?app=test-tiles.app");
-					await tiles(page, `test-home.launcher@ test-app.app@${A} test-app.nested@${N}`);
+					await page.open("/?app=p4-test-tiles.app");
+					await tiles(page, `p4-test-home.launcher@ p4-test-app.app@${A} p4-test-app.nested@${N}`);
 					// Each tile: the app's title, an anchored app's root by its workspace's name.
 					assert.equal(
 						await page.browser.evaluate(`document.querySelector('[data-app-tile-root="${N}"]').textContent`),
@@ -44,10 +47,10 @@ describe("the app tiles", { skip: BROWSER_SKIP }, () => {
 						await page.browser.evaluate(
 							`document.querySelector('[data-app-tile-root="${A}"]').getAttribute("href")`,
 						),
-						pathTo([pi, A], "?app=test-app.app"),
+						pathTo([pi, A], "?app=p4-test-app.app"),
 					);
 					await page.browser.click(`[data-app-tile-root="${A}"]`);
-					await at(page, pathTo([pi, A], "?app=test-app.app"));
+					await at(page, pathTo([pi, A], "?app=p4-test-app.app"));
 					assert.deepEqual(page.browser.errors, []);
 				},
 				{ viewport, plugins: PLUGINS },
@@ -59,13 +62,16 @@ describe("the app tiles", { skip: BROWSER_SKIP }, () => {
 		await chromePage(
 			"anna",
 			async (page, { pi, A, N }) => {
-				await page.open(pathTo([pi, A, N], "?app=test-tiles.app"));
-				await tiles(page, `test-app.app@${A} test-app.nested@${N} test-app.global@ test-home.launcher@`);
+				await page.open(pathTo([pi, A, N], "?app=p4-test-tiles.app"));
+				await tiles(
+					page,
+					`p4-test-app.app@${A} p4-test-app.nested@${N} p4-test-app.global@ p4-test-home.launcher@`,
+				);
 				assert.equal(
 					await page.browser.evaluate(
-						`document.querySelector('[data-app-tile="test-home.launcher"]').getAttribute("href")`,
+						`document.querySelector('[data-app-tile="p4-test-home.launcher"]').getAttribute("href")`,
 					),
-					pathTo([pi, A, N], "?app=test-home.launcher"),
+					pathTo([pi, A, N], "?app=p4-test-home.launcher"),
 				);
 			},
 			{ plugins: PLUGINS },
@@ -76,10 +82,31 @@ describe("the app tiles", { skip: BROWSER_SKIP }, () => {
 		await chromePage(
 			"kim",
 			async (page, { A }) => {
-				await page.open("/?app=test-tiles.app");
-				await tiles(page, `test-home.launcher@ test-app.app@${A}`);
+				await page.open("/?app=p4-test-tiles.app");
+				await tiles(page, `p4-test-home.launcher@ p4-test-app.app@${A}`);
 			},
 			{ plugins: PLUGINS },
+		);
+	});
+
+	it("link under a framing host's link base, a plain click still on the page (desktop)", async () => {
+		await chromePage(
+			"anna",
+			async (page, { pi, A }) => {
+				await page.open("/?app=p4-test-tiles.app");
+				const path = pathTo([pi, A], "?app=p4-test-app.app");
+				await hrefIs(
+					() =>
+						page.browser.evaluate<string | null>(
+							`document.querySelector('[data-app-tile-root="${A}"]')?.getAttribute("href") ?? null`,
+						),
+					`${LINK_BASE}${path}`,
+					"a tile's href under the link base",
+				);
+				await page.browser.click(`[data-app-tile-root="${A}"]`);
+				await at(page, path);
+			},
+			{ plugins: [...PLUGINS, "test/plugins/framing-host"] },
 		);
 	});
 });

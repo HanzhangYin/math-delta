@@ -4,11 +4,20 @@
 // names, a facade over the store's named query (ERNDL-1290: a reader holds `People` only). Both trusted, server code
 // only: the store they forward to checks no caller.
 
-import type { Context, Contract, FacetHost, P4Principal, Reference, Static } from "@earendil-works/p4/v1";
+import type {
+	Context,
+	Contract,
+	FacetHost,
+	KindName,
+	P4Principal,
+	Reference,
+	Static,
+	WorkspaceId,
+} from "@earendil-works/p4/v1";
 import { People, type RowFactsArgs, Things, ThingsStore } from "./contract.server.ts";
 import type { Source } from "./contract.ts";
-import type { ThingKind } from "./kind.ts";
-import type { Without, WorkspaceKind } from "./workspace.ts";
+import type { IdOf, ThingKind } from "./kind.ts";
+import type { StarterThing, WorkspaceKind } from "./workspace.ts";
 
 /** Serves `Things` and `People` on `host`. */
 export function serveThingsObjects(host: FacetHost<P4Principal>): void {
@@ -29,18 +38,17 @@ export function serveThingsObjects(host: FacetHost<P4Principal>): void {
 	host.serve(People, (_params, self) => ({ persons: self.get(ThingsStore, {}).personNames }));
 }
 
-/** What `makeThing` takes besides the kind: where, the name, the input (typed `I`), who makes it, what is left out. */
+/** What `makeThing` takes besides the kind: where, the name, the input (typed `I`), who makes it. */
 type MakeArgs<I> = {
-	readonly workspace: string;
+	readonly workspace: WorkspaceId;
 	readonly name: string;
 	readonly input: I;
 	readonly by: Source;
-	readonly without?: Without;
 };
 
 /**
  * Makes a thing of kind `Kind` as trusted server code (target §8): in `workspace`, named `name`, with `input` typed by
- * the kind, made by `by`, the default ticks but those `without` names. Answers its id. The input is checked against the
+ * the kind, made by `by` (Admin of it). Answers its id. The input is checked against the
  * kind's schema in the store too (`checkValue`): the types serve the author, the check the wire.
  */
 export async function makeThing<C extends Contract, I, F>(
@@ -48,21 +56,27 @@ export async function makeThing<C extends Contract, I, F>(
 	Kind: ThingKind<C, I, F>,
 	args: MakeArgs<NoInfer<I>>,
 	ctx: Context,
-): Promise<{ readonly thing: string }> {
-	return things.make({ ...args, kind: Kind.name }, ctx);
+): Promise<{ readonly thing: IdOf<ThingKind<C, I, F>> }> {
+	const { thing } = await things.make({ ...args, kind: Kind.name }, ctx);
+	// The thing the make made of `Kind`: one of its things.
+	return { thing: thing as IdOf<ThingKind<C, I, F>> };
 }
 
 /**
  * Makes a workspace of workspace kind `Kind` as trusted server code (target §8): right below `workspace`, named `name`,
- * with `input` typed by the kind, made by `by`, its default ticks but those `without` names. Answers its id.
+ * with `input` typed by the kind, made by `by` (Admin of it), with starter `things` (target §8). Answers its id.
  */
 export async function makeWorkspace<I>(
 	things: Reference<typeof Things>,
 	Kind: WorkspaceKind<I>,
-	args: MakeArgs<NoInfer<I>>,
+	args: MakeArgs<NoInfer<I>> & { readonly things?: readonly StarterThing[] },
 	ctx: Context,
-): Promise<{ readonly workspace: string }> {
-	return things.makeWorkspace({ ...args, kind: Kind.name }, ctx);
+): Promise<{ readonly workspace: WorkspaceId }> {
+	const { things: starters, ...rest } = args;
+	return things.makeWorkspace(
+		{ ...rest, kind: Kind.name, ...(starters === undefined ? {} : { things: [...starters] }) },
+		ctx,
+	);
 }
 
 /** A row's facts as a kind's plugin sets them (see `Things.setFacts`): those left out stay as they are. */
@@ -76,7 +90,7 @@ type RowFactsOf = Omit<Static<typeof RowFactsArgs>, "kind">;
  */
 export async function setRowFacts(
 	things: Reference<typeof Things>,
-	Kind: { readonly name: string },
+	Kind: { readonly name: KindName },
 	facts: RowFactsOf,
 	ctx: Context,
 ): Promise<null> {

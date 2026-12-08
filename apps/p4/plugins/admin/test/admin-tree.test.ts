@@ -1,14 +1,16 @@
 // Super Admin's tree (admin-tree.tsx): Pi at the top as the reader sees it, inert nodes named with no actions, nodes
 // off the reader's paths absent; an open node watches its children (a closed one holds nothing) and lists them live and
 // by name, then the Archived fold, the things (from above folded, the management listing's bare rows for a manager,
-// fixed things locked) and the People fold (Who is here's order, hidden marked; a guest sees only herself); the fold
-// holding the focused tab opens and marks it; a tab switch sorts no unchanged list; a closed Archived fold holds
-// nothing; a collapsed node's holds are released once the page's linger ends; a phone level archived while shown says
-// Not available; the phone's controls are 48 px targets. Dragging a workspace node: `admin-drag.test.ts`.
+// fixed things locked) and the People fold (Share's order, owners first and marked; a guest sees only herself
+// and the owners); the fold holding the focused tab opens and marks it; a tab switch sorts no unchanged list; a closed
+// Archived fold holds nothing; a collapsed node's holds are released once the page's linger ends; a phone level
+// archived while shown says Not available; the phone's controls are 48 px targets. Dragging a workspace node:
+// `admin-drag.test.ts`.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { BROWSER_SKIP, DESKTOP, PHONE } from "@earendil-works/p4/v1/testing";
+import { SessionWorkspace, sessionOf } from "@earendil-works/p4/v1";
+import { BROWSER_SKIP, DESKTOP, ids, PHONE } from "@earendil-works/p4/v1/testing";
 import { eventually } from "../../../test/until.ts";
 import { LONG_TIMERS } from "../../things/test/hooks-world.ts";
 import { recordFrames, sentFrames, sentHolds } from "../../things/test/page-world.ts";
@@ -25,7 +27,7 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 			"anna",
 			{ viewport: DESKTOP },
 			async (page, world) => {
-				await page.open("/?app=admin.app");
+				await page.open("/?app=p4.admin.app");
 				await shows(page, `[data-admin-thing='${world.recipes}']`);
 				await press(page, `[data-admin-toggle='${world.coding}']`);
 				await press(page, `[data-admin-toggle='${world.p3}']`);
@@ -49,7 +51,7 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 			"leo",
 			{ viewport: DESKTOP },
 			async (page, world) => {
-				await page.open("/?app=admin.app");
+				await page.open("/?app=p4.admin.app");
 				await shows(page, `[data-admin-inert][data-admin-node='${world.pi}']`);
 				await shows(page, `[data-admin-node='${world.family}']:not([data-admin-inert])`);
 				await shows(page, `[data-admin-node='${world.coding}']:not([data-admin-inert])`);
@@ -68,29 +70,27 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 		);
 	});
 
-	it("shows Kim only herself among Deploy fix's people (desktop)", async () => {
+	it("shows Kim, a Viewer by invite, everyone with a role at Deploy fix, the owner marked (desktop)", async () => {
 		await adminPage("kim", { viewport: DESKTOP }, async (page, world) => {
-			await page.open(`/w/${world.pi}/${world.coding}/${world.p3}/${world.deploy}?app=admin.app`);
+			await page.open(`/w/${world.pi}/${world.coding}/${world.p3}/${world.deploy}?app=p4.admin.app`);
 			await press(page, `[data-admin-fold='people.${world.deploy}']`);
-			await shows(page, `[data-admin-people='${world.deploy}'] [data-admin-party]`);
-			assert.deepEqual(
-				await page.browser.evaluate(
-					`[...document.querySelectorAll("[data-admin-people='${world.deploy}'] [data-admin-party]")]
-						.map((p) => p.textContent)`,
-				),
-				["kim"],
-			);
+			const rows = `[...document.querySelector("[data-admin-people='${world.deploy}']").children]
+				.map((row) => row.firstElementChild.textContent
+					+ (row.querySelector("[data-admin-owner]") === null ? "" : " (owner)"))`;
+			await page.browser.wait(`${rows}.length === 3`);
+			// Anyone with a role sees the people list: Leo from Coding, the owner from Pi.
+			assert.deepEqual(await page.browser.evaluate(rows), ["Anna (owner)", "kim", "leo"]);
 		});
 	});
 
 	it("holds a node's lists only while it is open, and follows its children live and by name (desktop)", async () => {
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world, writes) => {
 			await recordFrames(page);
-			await page.open("/?app=admin.app");
+			await page.open("/?app=p4.admin.app");
 			await shows(page, `[data-admin-node='${world.coding}']`);
 			const thingsOf = async (workspace: string) =>
 				(await sentHolds(page)).filter(
-					({ contract, params }) => contract === "things.managed-things-list" && params.includes(workspace),
+					({ contract, params }) => contract === "p4.things.managed-things-list" && params.includes(workspace),
 				).length;
 			assert.equal(await thingsOf(world.coding), 0, "a closed node holds no list");
 			await press(page, `[data-admin-toggle='${world.coding}']`);
@@ -108,15 +108,15 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world) => {
 			await page.browser.call("Page.addScriptToEvaluateOnNewDocument", { source: LONG_TIMERS });
 			await recordFrames(page);
-			await page.open("/?app=admin.app");
+			await page.open("/?app=p4.admin.app");
 			await press(page, `[data-admin-toggle='${world.coding}']`);
 			await press(page, `[data-admin-fold='people.${world.coding}']`);
 			await shows(page, `[data-admin-people='${world.coding}'] [data-admin-party]`);
 			await shows(page, `[data-admin-things='${world.coding}']`);
 			const held = (contract: string) => async () =>
 				(await sentHolds(page)).filter((hold) => hold.contract === contract && hold.params.includes(world.coding));
-			const [things] = await held("things.managed-things-list")();
-			const [people] = await held("things.people-list")();
+			const [things] = await held("p4.things.managed-things-list")();
+			const [people] = await held("p4.things.share-list")();
 			assert.ok(things !== undefined && people !== undefined, "the open node holds its things and its people");
 			const released = async () =>
 				(await sentFrames(page)).flatMap((frame) => (frame.kind === "release" ? [frame.id] : []));
@@ -138,19 +138,23 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 		});
 	});
 
-	it("marks a manager's bare rows and a fixed thing's lock (desktop)", async () => {
+	it("lists a manager's bare row, which opens its Settings, and marks a fixed thing's lock (desktop)", async () => {
 		await adminPage(
 			"leo",
 			{ viewport: DESKTOP, plugins: ["test/plugins/fixed-probe"] },
 			async (page, world, writes) => {
+				// Leo, an Editor of Coding, isn't let in on Secret (his own None row on it) but may move it: a bare row.
 				const leo = { kind: "person", person: world.person.leo } as const;
-				const secret = await writes.thing("Secret", { workspace: world.coding, without: { everyone: "all" } });
-				await writes.tick(world.coding, "link", { party: leo, workspace: world.coding });
-				const crew = await writes.workspace("Crew", world.coding, "fixed-probe.crew");
-				await page.open("/?app=admin.app");
+				const secret = await writes.thing("Secret", { workspace: world.coding });
+				await writes.role(leo, "none", { workspace: world.coding, thing: secret });
+				const crew = await writes.workspace("Crew", world.coding, ids.kind("p4-test-fixed-probe.crew"));
+				await page.open("/?app=p4.admin.app");
 				await press(page, `[data-admin-toggle='${world.coding}']`);
 				await shows(page, `[data-admin-thing='${secret}']`);
-				await shows(page, "[data-admin-bare]");
+				// No "no access" mark: every row a reader sees opens for them (its Settings here).
+				assert.ok(await gone(page, "[data-admin-bare]"));
+				await press(page, `[data-admin-thing='${secret}']`);
+				await shows(page, "[data-admin-tab-settings]");
 				await press(page, `[data-admin-toggle='${crew}']`);
 				await shows(page, `[data-admin-things='${crew}'] [data-admin-lock]`);
 			},
@@ -158,32 +162,28 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 		);
 	});
 
-	it("orders People as Who is here does: named, then unnamed agents, hidden last and marked (desktop)", async () => {
+	it("orders People as Share does: the owners, named, then unnamed agents; a None row takes one out (desktop)", async () => {
 		// Opus, ERNDL-1274 round 1, must 2 (target §14); should 2: an unnamed agent's row opens nothing.
 		await adminPage("leo", { viewport: DESKTOP }, async (page, world, writes) => {
 			const lab = await writes.workspace("Lab", world.pi);
-			await writes.putIn({ kind: "agent", session: lab }, world.coding);
+			await writes.role({ kind: "agent", session: sessionOf(lab) }, "editor", { workspace: world.coding });
 			await writes.person("Zed", world.coding);
-			// Amy comes from Pi: a party from above is what a Manage people holder hides here.
+			// Amy comes from Pi; her None row at Coding takes her out there.
 			const amy = await writes.person("Amy", world.pi);
-			await writes.hide({ kind: "party", party: { kind: "person", person: amy } }, world.coding);
-			await writes.tick(world.coding, "managePeople", {
-				workspace: world.coding,
-				party: { kind: "person", person: world.person.leo },
-			});
-			await page.open("/?app=admin.app");
+			await writes.role({ kind: "person", person: amy }, "none", { workspace: world.coding });
+			await page.open("/?app=p4.admin.app");
 			await press(page, `[data-admin-toggle='${world.coding}']`);
 			await press(page, `[data-admin-fold='people.${world.coding}']`);
 			const rows = `[...document.querySelector("[data-admin-people='${world.coding}']").children]
 				.map((row) => row.firstElementChild.textContent
-					+ (row.querySelector("[data-admin-hidden]") === null ? "" : " (hidden)"))`;
+					+ (row.querySelector("[data-admin-owner]") === null ? "" : " (owner)"))`;
 			await page.browser.wait(`${rows}.length === 4`);
 			assert.deepEqual(
 				await page.browser.evaluate(rows),
-				["leo", "Zed", "an agent", "Amy (hidden)"],
-				"People in Who is here's order",
+				["Anna (owner)", "leo", "Zed", "an agent"],
+				"People in Share's order, the owner first",
 			);
-			// The unnamed agent is text, no button; the hidden person carries the mark.
+			// The unnamed agent is text, no button.
 			assert.equal(
 				await page.browser.evaluate(
 					`[...document.querySelectorAll("[data-admin-people='${world.coding}'] [data-admin-party]")].length`,
@@ -196,8 +196,8 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 	it("opens and marks a focused person in the People fold (desktop)", async () => {
 		// Astra, ERNDL-1274 round 1, should 2.
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world) => {
-			await page.open(`/-/p.${world.coding}.${world.person.leo}~v.things.person?app=admin.app`);
-			await shows(page, "[data-admin-tab-view='things.person']");
+			await page.open(`/-/p.${world.coding}.${world.person.leo}~v.p4.things.person?app=p4.admin.app`);
+			await shows(page, "[data-admin-tab-view='p4.things.person']");
 			await page.browser.wait(
 				`document.querySelector("[data-admin-fold='people.${world.coding}']")?.getAttribute("aria-expanded") === "true"`,
 			);
@@ -209,8 +209,8 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 
 	it("opens From above when it holds the focused thing (desktop)", async () => {
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world) => {
-			await page.open(`/-/t.${world.p3}.${world.recipes}~v.notes.notes?app=admin.app`);
-			await shows(page, "[data-admin-tab-view='notes.notes']");
+			await page.open(`/-/t.${world.p3}.${world.recipes}~v.p4.notes.notes?app=p4.admin.app`);
+			await shows(page, "[data-admin-tab-view='p4.notes.notes']");
 			await page.browser.wait(
 				`document.querySelector("[data-admin-fold='above.${world.p3}']")?.getAttribute("aria-expanded") === "true"`,
 			);
@@ -224,20 +224,24 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 	it("sorts no unchanged list on a tab switch (desktop)", async () => {
 		// Astra, ERNDL-1274 round 1, must 8: the sorts of Pi's things counted across a switch to Plugins.
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world) => {
-			await page.open("/?app=admin.app");
+			await page.open("/?app=p4.admin.app");
 			await shows(page, `[data-admin-thing='${world.recipes}']`);
 			await page.browser.evaluate(`(() => {
 				const sort = Array.prototype.sort;
 				window.treeSorts = 0;
 				Array.prototype.sort = function (compare) {
-					if (this.some((x) => x?.row?.id === "${world.recipes}" || x?.id === "${world.recipes}")) window.treeSorts++;
+					if (this.some((x) => x?.row?.thing === "${world.recipes}" || x?.thing === "${world.recipes}")) window.treeSorts++;
 					return sort.call(this, compare);
 				};
 			})()`);
+			// The counter sees a sort of the rows' shape (a positive control), then starts from zero.
+			await page.browser.evaluate(`[{ thing: "${world.recipes}", name: "Recipes" }].sort()`);
+			assert.equal(await page.browser.evaluate("window.treeSorts"), 1);
+			await page.browser.evaluate("window.treeSorts = 0");
 			await press(page, "[data-admin-plugins-node]");
 			await shows(page, "[data-admin-plugins]");
 			await page.browser.evaluate(PAINTED);
-			assert.equal(await page.browser.evaluate("window.treeSorts"), 0);
+			assert.equal(await page.browser.evaluate("window.treeSorts"), 0, "a tree list sorted again on the tab switch");
 		});
 	});
 
@@ -245,10 +249,10 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 		// Opus, ERNDL-1274 round 1, should 6.
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world) => {
 			await recordFrames(page);
-			await page.open("/?app=admin.app");
+			await page.open("/?app=p4.admin.app");
 			await shows(page, `[data-admin-fold='archived.${world.pi}']`);
 			const archived = async () =>
-				(await sentHolds(page)).filter(({ contract }) => contract === "things.archived-list").length;
+				(await sentHolds(page)).filter(({ contract }) => contract === "p4.things.archived-list").length;
 			assert.equal(await archived(), 0, "a closed fold holds no list");
 			await press(page, `[data-admin-fold='archived.${world.pi}']`);
 			await shows(page, `[data-admin-archived='${world.pi}']`);
@@ -259,13 +263,13 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 	it("says Not available for a phone level archived while shown, its entry kept (phone)", async () => {
 		// Astra, ERNDL-1274 round 1, must 7.
 		await adminPage("anna", { viewport: PHONE }, async (page, world, writes) => {
-			await page.open(`/-/w.${world.family}~tree?app=admin.app`);
+			await page.open(`/-/w.${world.family}~tree?app=p4.admin.app`);
 			await shows(page, `[data-admin-level='${world.family}']`);
 			await writes.store((store, ctx) =>
-				store.setArchived({ parent: world.pi, thing: world.family, archived: true }, ctx),
+				store.setArchived({ parent: world.pi, workspace: world.family, archived: true }, ctx),
 			);
 			await shows(page, "[data-admin-not-available]");
-			await at(page, `/-/w.${world.family}~tree?app=admin.app`);
+			await at(page, `/-/w.${world.family}~tree?app=p4.admin.app`);
 			const text = await page.browser.evaluate<string>(`document.querySelector("[data-admin-app]").innerText`);
 			assert.ok(!text.includes("Family"), text);
 		});
@@ -274,7 +278,7 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 	it("makes the phone's controls 48 px touch targets themselves (phone)", async () => {
 		// Astra, ERNDL-1274 round 1, should 1.
 		await adminPage("anna", { viewport: PHONE }, async (page, world) => {
-			await page.open("/?app=admin.app");
+			await page.open("/?app=p4.admin.app");
 			await shows(page, `[data-admin-fold='people.${world.pi}']`);
 			await shows(page, `[data-admin-node='${world.family}']`);
 			// Each measured control once it shows: a row's ⋯ and a thing come with their own holds, later than the level.
@@ -305,11 +309,14 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 	it("draws a session row's status mark, a plain workspace none (desktop)", async () => {
 		// 1274 lands after ERNDL-1276: the tree's session rows carry `markOf` through `SessionMark` (both issues say so).
 		await adminPage("anna", { viewport: DESKTOP }, async (page, world, writes) => {
-			const session = await writes.workspace("Hotfix", world.p3, "sessions.session");
+			const session = await writes.workspace("Hotfix", world.p3, SessionWorkspace.name);
 			await writes.store((store, ctx) =>
-				store.setFacts({ kind: "sessions.session", row: session, touchedAt: 1, attention: "working" }, ctx),
+				store.setFacts(
+					{ kind: SessionWorkspace.name, row: session, touchedAt: ids.epochMs(1), attention: "working" },
+					ctx,
+				),
 			);
-			await page.open("/?app=admin.app");
+			await page.open("/?app=p4.admin.app");
 			await press(page, `[data-admin-toggle='${world.coding}']`);
 			await press(page, `[data-admin-toggle='${world.p3}']`);
 			await shows(page, `[data-admin-node='${session}'] ~ [data-session-mark='working']`);
@@ -322,7 +329,7 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 			"anna",
 			{ viewport: PHONE },
 			async (page, world) => {
-				await page.open(`/-/w.${world.p3}~tree?app=admin.app`);
+				await page.open(`/-/w.${world.p3}~tree?app=p4.admin.app`);
 				await shows(page, `[data-admin-level='${world.p3}']`);
 				await shows(page, `[data-admin-node='${world.deploy}']`);
 				await shows(page, `[data-admin-thing='${world.plan}']`);
@@ -331,5 +338,19 @@ describe("Super Admin's tree", { skip: BROWSER_SKIP }, () => {
 			},
 			"level-phone",
 		);
+	});
+
+	it("lists a kind with no ticks to nobody: Pi's Local key vault, not even to the owner (desktop)", async () => {
+		// Mario: nothing to open or govern, so no row; on main Super Admin marked it "held by Pi".
+		await adminPage("anna", { viewport: DESKTOP }, async (page, world) => {
+			await page.open("/?app=p4.admin.app");
+			await shows(page, `[data-admin-things='${world.pi}'] [data-admin-thing='${world.recipes}']`);
+			assert.equal(
+				await page.browser.evaluate(
+					`[...document.querySelectorAll("[data-admin-thing]")].some((n) => n.textContent === "Local key vault")`,
+				),
+				false,
+			);
+		});
 	});
 });

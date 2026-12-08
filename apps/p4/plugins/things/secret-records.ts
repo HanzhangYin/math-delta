@@ -1,11 +1,27 @@
-// Things-owned secret records: owner eligibility and checked final association with Pi's fixed vault.
+// Things-owned secret records: pending-write recovery and final association with the owning Thing.
 
-import { type FacetHost, FileVaultKind, invalid, type P4Principal, type Static, type Tx } from "@earendil-works/p4/v1";
-import { type SecretAddArgs, type SecretAddResult, SecretRecords, ThingsStore } from "./contract.server.ts";
-import type { Tables } from "./tables.ts";
+import {
+	eq,
+	type FacetHost,
+	invalid,
+	type P4Principal,
+	query,
+	type Static,
+	type ThingId,
+	type Tx,
+} from "@earendil-works/p4/v1";
+import {
+	type SecretCommitResult,
+	SecretRecords,
+	type SecretReserveResult,
+	type ThingSecretRow,
+	ThingsStore,
+} from "./contract.server.ts";
+import { NOT_ARCHIVED, Secrets, type Tables } from "./tables.ts";
 
-type SecretAdd = Static<typeof SecretAddArgs>;
-type AddResult = Static<typeof SecretAddResult>;
+type SecretBinding = Static<typeof ThingSecretRow>;
+type CommitResult = Static<typeof SecretCommitResult>;
+type ReserveResult = Static<typeof SecretReserveResult>;
 type ThingSecretPhase = "live" | "making" | "none";
 type ThingSecretTables = Pick<Tables, "things" | "secrets">;
 
@@ -16,84 +32,113 @@ export function serveSecretRecords(host: FacetHost<P4Principal>): void {
 		return {
 			secrets: store.secrets,
 			checkOwner: (args, ctx) => store.checkSecretOwner(args, ctx),
-			add: (args, ctx) => store.addSecret(args, ctx),
+			reserve: (args, ctx) => store.reserveSecret(args, ctx),
+			commit: (args, ctx) => store.commitSecret(args, ctx),
+			pending: (args, ctx) => store.pendingSecret(args, ctx),
+			cancelPending: (args, ctx) => store.cancelPendingSecret(args, ctx),
 			isBound: (args, ctx) => store.secretIsBound(args, ctx),
 			remove: (args, ctx) => store.removeSecret(args, ctx),
 		};
 	});
 }
 
-/** Validates owners and writes Things-owned secret rows over one store object's tables. */
+/** Reserves and commits secret associations on the Things store's transaction line. */
 export class SecretRecordWrites {
 	readonly #tables: ThingSecretTables;
-	readonly #makingThingKind: (thing: string) => string | undefined;
+	readonly #makingThingKind: (thing: ThingId) => string | undefined;
 
-	constructor(tables: ThingSecretTables, makingThingKind: (thing: string) => string | undefined) {
+	constructor(tables: ThingSecretTables, makingThingKind: (thing: ThingId) => string | undefined) {
 		this.#tables = tables;
 		this.#makingThingKind = makingThingKind;
 	}
 
 	/** Refuses unless `thing` is a live ordinary Thing or its ordinary make is still pending. */
-	async checkOwner(tx: Tx, thing: string): Promise<null> {
+	async checkOwner(tx: Tx, thing: ThingId): Promise<null> {
 		if ((await this.#thingPhase(tx, thing)) === "none") throw invalid("args", "things: no secret Thing");
 		return null;
 	}
 
-	/** Adds only while the owning Thing remains eligible. */
-	async add(tx: Tx, { thing, tokenHash, reference, vault }: SecretAdd): Promise<AddResult> {
-		const thingPhase = await this.#thingPhase(tx, thing);
+	/** Persists pending metadata before Secrets writes ciphertext. */
+	async reserve(tx: Tx, write: SecretBinding): Promise<ReserveResult> {
+		const thingPhase = await this.#thingPhase(tx, write.thing);
 		if (thingPhase === "none") return CHANGED;
-		if ((await tx.get(this.#tables.secrets, { tokenHash })) !== undefined) return { kind: "collision" };
-		// A pending make does not share the database transaction, so recheck it at the commit.
-		tx.check(() => {
-			if (thingPhase === "making" && !this.#thingIsMaking(thing)) throw new SecretAddChanged();
-		});
-		tx.put(this.#tables.secrets, {
-			tokenHash,
-			thing,
-			vault,
-			vaultKind: FileVaultKind.name,
-			reference,
-		});
-		return { kind: "added" };
+		if ((await tx.get(this.#tables.secrets, { token: write.token })) !== undefined) return COLLISION;
+		this.#checkMaking(tx, write.thing, thingPhase);
+		tx.put(this.#tables.secrets, { ...write, committed: false });
+		return { kind: "reserved" };
 	}
 
-	/** Whether this Thing and encrypted-value row exactly match the bound secret. */
-	async isBound(
-		tx: Tx,
-		{ thing, tokenHash, reference, vault }: Pick<SecretAdd, "thing" | "tokenHash" | "reference" | "vault">,
-	): Promise<boolean> {
-		const row = await tx.get(this.#tables.secrets, { tokenHash });
-		return row?.thing === thing && row.reference === reference && row.vault === vault;
+	/** Atomically promotes one exact pending write to its final record while its owner remains eligible. */
+	async commit(tx: Tx, write: SecretBinding): Promise<CommitResult> {
+		const pending = await tx.get(this.#tables.secrets, { token: write.token });
+		if (pending?.thing !== write.thing || pending.committed) return CHANGED;
+		const thingPhase = await this.#thingPhase(tx, write.thing);
+		if (thingPhase === "none") return CHANGED;
+		this.#checkMaking(tx, write.thing, thingPhase);
+		tx.update(this.#tables.secrets, { token: write.token }, { committed: true });
+		return { kind: "committed" };
 	}
 
-	/** Removes one Thing's secret; another Thing cannot remove it, and repetition is safe. */
-	async remove(tx: Tx, tokenHash: string, thing: string): Promise<null> {
-		const row = await tx.get(this.#tables.secrets, { tokenHash });
-		if (row?.thing === thing) tx.delete(this.#tables.secrets, { tokenHash });
+	/** Reads the first pending write; startup recovery releases it before reading the next. */
+	async pending(tx: Tx): Promise<SecretBinding | null> {
+		const pending = query(Secrets)
+			.where((row) => eq(row.committed, false))
+			.orderBy((row) => row.thing, "asc");
+		for await (const { token, thing } of tx.rows(this.#tables.secrets, pending)) return { token, thing };
 		return null;
 	}
 
+	/** Releases one exact reservation. */
+	async cancelPending(tx: Tx, write: SecretBinding): Promise<null> {
+		const pending = await tx.get(this.#tables.secrets, { token: write.token });
+		if (pending?.thing === write.thing && !pending.committed) {
+			tx.delete(this.#tables.secrets, { token: write.token });
+		}
+		return null;
+	}
+
+	/** Whether this token is bound to the owning Thing. */
+	async isBound(tx: Tx, { thing, token }: SecretBinding): Promise<boolean> {
+		const row = await tx.get(this.#tables.secrets, { token });
+		return row?.thing === thing && row.committed;
+	}
+
+	/** Removes one Thing's secret; another Thing cannot remove it, and repetition is safe. */
+	async remove(tx: Tx, token: string, thing: ThingId): Promise<null> {
+		const row = await tx.get(this.#tables.secrets, { token });
+		if (row?.thing === thing && row.committed) tx.delete(this.#tables.secrets, { token });
+		return null;
+	}
+
+	#checkMaking(tx: Tx, thing: ThingId, phase: ThingSecretPhase): void {
+		if (phase === "making") {
+			tx.check(() => {
+				if (!this.#thingIsMaking(thing)) throw new SecretWriteChanged();
+			});
+		}
+	}
+
 	/** An archived Thing is not live, and a workspace has neither an ordinary Thing row nor making phase. */
-	async #thingPhase(tx: Tx, thing: string): Promise<ThingSecretPhase> {
+	async #thingPhase(tx: Tx, thing: ThingId): Promise<ThingSecretPhase> {
 		const row = await tx.get(this.#tables.things, { thing });
-		if (row !== undefined) return row.archivedAt === 0 ? "live" : "none";
+		if (row !== undefined) return row.archivedAt === NOT_ARCHIVED ? "live" : "none";
 		return this.#thingIsMaking(thing) ? "making" : "none";
 	}
 
 	/** Whether an ordinary Thing's make can still acquire secrets. */
-	#thingIsMaking(thing: string): boolean {
+	#thingIsMaking(thing: ThingId): boolean {
 		return this.#makingThingKind(thing) !== undefined;
 	}
 }
 
-const CHANGED: AddResult = { kind: "changed" };
+const CHANGED = { kind: "changed" } as const;
+const COLLISION = { kind: "collision" } as const;
 
-/** The add's commit check found that its pending Thing is no longer eligible. */
-class SecretAddChanged extends Error {}
+/** The write's commit check found that its pending Thing is no longer eligible. */
+class SecretWriteChanged extends Error {}
 
 /** Converts an owner race into `changed` and rethrows every other failure. */
-export function refusedSecretAdd(error: unknown): AddResult {
-	if (error instanceof SecretAddChanged) return CHANGED;
+export function refusedSecretWrite(error: unknown): typeof CHANGED {
+	if (error instanceof SecretWriteChanged) return CHANGED;
 	throw error;
 }

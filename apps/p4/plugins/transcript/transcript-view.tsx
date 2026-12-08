@@ -5,7 +5,7 @@
 // writes no read mark. Without Read it says so; while the feed loads, a skeleton.
 
 import { Message, Prose, SkeletonText, Text } from "@earendil-works/elanor-react";
-import { withTicks } from "@earendil-works/p4/v1";
+import { AgentConversation, type ConversationKey, type SessionId, withTicks } from "@earendil-works/p4/v1";
 import {
 	type AssistantMessage,
 	useHeld,
@@ -16,14 +16,15 @@ import {
 } from "@earendil-works/p4/v1/web";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { answerOf, contentOf, imagesOf, saidOf, textOf } from "./content.ts";
-import { TranscriptFeed } from "./contract.ts";
 import type { Quote, TranscriptProps } from "./contract.web.ts";
 import type { ConversationModel, ConversationModels, FeedRef } from "./conversation-model.ts";
 import type { Estimable, RowEstimator } from "./list/estimate.ts";
 import type { KeptHeights } from "./list/heights.ts";
 import { VirtualList } from "./list/virtual-list.tsx";
 import type { LiveStore } from "./live-store.ts";
+import { ChipsProvider } from "./mention-chip.tsx";
 import { messages } from "./messages.ts";
+import { transcriptPlugin } from "./plugin.ts";
 import { RowCache } from "./row-cache.ts";
 import { RowView } from "./rows/row-view.tsx";
 import { type AnyRow, CallCache, committedRows, type Row, type TailRow, tailRows } from "./rows.ts";
@@ -42,7 +43,7 @@ export type TranscriptParts = {
 /** The transcript of a session's conversation (see the file's head). */
 export function TranscriptView(props: TranscriptProps & { readonly parts: TranscriptParts }) {
 	const { t } = useMessages(messages);
-	const ref = useHeld(TranscriptFeed, { session: props.session, conversation: props.conversation });
+	const ref = useHeld(AgentConversation, { session: props.session, conversation: props.conversation });
 	const live = useLive(ref);
 	const state = useRefState(ref);
 	const reader = withTicks(live, "read");
@@ -121,12 +122,22 @@ function Loading() {
 /** No activity opened. */
 const NO_OPEN: ReadonlySet<string> = new Set();
 
+const OPEN = transcriptPlugin.id("open");
+
+/**
+ * The page-state key of the activities opened in `session`'s `conversation`: page state is shared by every plugin, so
+ * the key starts with the plugin's name; a session's id (a UUID) and a conversation's key (decimal) hold no `:`.
+ */
+function openKey(session: SessionId, conversation: ConversationKey): string {
+	return `${OPEN}:${session}:${conversation}`;
+}
+
 /** A held conversation's rows in the list. */
 function Conversation(props: TranscriptProps & { readonly parts: TranscriptParts; readonly model: ConversationModel }) {
 	const { t } = useMessages(messages);
 	const { model, parts, session, conversation } = props;
 	const items = useSyncExternalStore(model.subscribe, () => model.items());
-	const [open, setOpen] = usePageState(`transcript.open:${session}:${conversation}`, NO_OPEN);
+	const [open, setOpen] = usePageState(openKey(session, conversation), NO_OPEN);
 	const caches = useRef<{ rows: RowCache<Row>; calls: CallCache } | undefined>(undefined);
 	caches.current ??= { rows: new RowCache(), calls: new CallCache() };
 	const committed = useMemo(
@@ -181,22 +192,29 @@ function Conversation(props: TranscriptProps & { readonly parts: TranscriptParts
 	return (
 		<TranscriptContext value={shared}>
 			<SendersContext value={senders}>
-				<div className={styles.transcript} role="log" aria-label={t("sessionView")} data-transcript={conversation}>
-					<VirtualList
-						rows={rows}
-						heights={heights}
-						estimate={estimate}
-						measured={measured}
-						renderRow={renderRow}
-						holding={busy}
-						onEarlier={onEarlier}
-						jumpLabel={t("jump")}
-						scrollerRef={(element) => {
-							shown.root(element);
-							if (element !== null) estimator.resize(element.clientWidth);
-						}}
-					/>
-				</div>
+				<ChipsProvider>
+					<div
+						className={styles.transcript}
+						role="log"
+						aria-label={t("sessionView")}
+						data-transcript={conversation}
+					>
+						<VirtualList
+							rows={rows}
+							heights={heights}
+							estimate={estimate}
+							measured={measured}
+							renderRow={renderRow}
+							holding={busy}
+							onEarlier={onEarlier}
+							jumpLabel={t("jump")}
+							scrollerRef={(element) => {
+								shown.root(element);
+								if (element !== null) estimator.resize(element.clientWidth);
+							}}
+						/>
+					</div>
+				</ChipsProvider>
 			</SendersContext>
 		</TranscriptContext>
 	);
@@ -246,8 +264,15 @@ function estimable(row: AnyRow, model: ConversationModel): Estimable {
 		}
 		case "answer":
 			return { kind: row.kind, chars: answerOf(row.entry.model![0] as AssistantMessage).text.length, images: [] };
+		case "streaming": {
+			// Its text so far, as an answer's: the estimator learns from each frame's height, which grows with the text (the
+			// thinking is folded under "Thought").
+			const partial = model.live.get("answer");
+			const chars = partial === undefined ? 0 : answerOf(partial as unknown as AssistantMessage).text.length;
+			return { kind: row.kind, chars, images: [] };
+		}
 		case "queued": {
-			const input = model.live.get("queued").find((each) => each.id === row.id);
+			const input = model.live.get("queued").find((each) => each.id === row.item);
 			return { kind: row.kind, chars: textOf(saidOf(input?.entry, input?.content).content).length, images: [] };
 		}
 		default:

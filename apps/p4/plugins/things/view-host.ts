@@ -23,13 +23,15 @@ import {
 	type PathRow,
 	reportError,
 	until,
+	type ViewId,
+	type WorkspaceId,
 	withAbortSignal,
 } from "@earendil-works/p4/v1";
 import { type Face, navigate, type Target, targetPath, useHost, useScreenId } from "@earendil-works/p4/v1/web";
 import { createContext, useContext, useLayoutEffect, useSyncExternalStore } from "react";
 import { keepsApp } from "./app-order.ts";
 import type { RegisteredApp } from "./apps.ts";
-import { Locate } from "./locate.ts";
+import { Locate, NOT_ASKED } from "./locate.ts";
 import type { PageShown } from "./page-view.ts";
 import { locateOf } from "./path-rows.ts";
 
@@ -78,12 +80,22 @@ export function usePageRefused(): boolean {
 }
 
 /**
+ * The app drawing the page (`?app=`, an Opens with naming it, or the path's nearest anchored app, as the page host
+ * picked it), `undefined` where none draws: what `Recommended` entries naming an app are read against. A reading of
+ * the page host's bound `PageShown`, following it.
+ */
+export function useDrawingApp(): ViewId | undefined {
+	const host = pageHostOf(useHost());
+	return useSyncExternalStore(host.subscribe, host.drawingApp);
+}
+
+/**
  * Opens a workspace at its own address (a history step): `open(workspace)` (target §18, §20). It names no app or view,
  * so the page resolves it in place (the path's nearest anchored app, else the view order), as Super Admin's Go to
  * does; a workspace denied or gone moves nothing and shows "Not available" in place. Inside an app, the app opens what
  * it shows with `useViewHost().openTarget`, which keeps it.
  */
-export function useOpenWorkspace(): (workspace: string) => void {
+export function useOpenWorkspace(): (workspace: WorkspaceId) => void {
 	return pageHostOf(useHost()).openWorkspace;
 }
 
@@ -135,18 +147,26 @@ class PageHost implements ViewHost {
 	};
 
 	/** Leaves for `workspace`'s own address, naming no choice. */
-	readonly openWorkspace = (workspace: string): void => {
+	readonly openWorkspace = (workspace: WorkspaceId): void => {
 		this.#open({ kind: "workspace", workspace }, LEAVE);
 	};
 
-	/** Navigates from `shown` from now on; a move to another screen drops a pending open and ends a refusal. */
+	/**
+	 * Navigates from `shown` from now on; a move to another screen drops a pending open and ends a refusal; a change of
+	 * the app drawing tells the readers.
+	 */
 	show(shown: ShownPage): void {
 		if (shown.screen !== this.#shown.screen) this.#cancel();
+		const drew = this.#shown.app;
 		this.#shown = shown;
 		if (this.#refused !== undefined && this.#refused !== shown.screen) this.#refuse(undefined);
+		else if (drew?.app !== shown.app?.app) this.#tell();
 	}
 
-	/** Subscribes `changed` to the refusal's changes (`useSyncExternalStore`). */
+	/** The app drawing the page, if any. */
+	readonly drawingApp = (): ViewId | undefined => this.#shown.app?.app;
+
+	/** Subscribes `changed` to the refusal's and the drawing app's changes (`useSyncExternalStore`). */
 	readonly subscribe = (changed: () => void): (() => void) => {
 		this.#listeners.add(changed);
 		return () => this.#listeners.delete(changed);
@@ -159,7 +179,7 @@ class PageHost implements ViewHost {
 	#open(target: Target, opening: Opening): void {
 		this.#cancel();
 		const shown = this.#shown;
-		const at = shown.path.findIndex(({ id }) => id === target.workspace);
+		const at = shown.path.findIndex((row) => row.workspace === target.workspace);
 		if (at !== -1) {
 			navigate(addressOf(target, shown.path.slice(0, at + 1), opening, shown.app));
 			return;
@@ -195,6 +215,11 @@ class PageHost implements ViewHost {
 	/** Shows a refusal on `screen` (none: ends it) and tells the readers. */
 	#refuse(screen: string | undefined): void {
 		this.#refused = screen;
+		this.#tell();
+	}
+
+	/** Tells the readers something they read changed. */
+	#tell(): void {
 		for (const changed of this.#listeners) changed();
 	}
 
@@ -213,7 +238,7 @@ function currentEntry(): string | undefined {
 /** `target`'s address at `path` (its rows from Pi) as `opening` names it, from a page `app` draws (if any). */
 function addressOf(target: Target, path: readonly PathRow[], opening: Opening, app: RegisteredApp | undefined): string {
 	return targetPath(
-		path.map(({ id }) => id),
+		path.map(({ workspace }) => workspace),
 		target,
 		faceOf(target, path, opening, app),
 	);
@@ -256,8 +281,8 @@ function pageHostOf(chord: Host): PageHost {
  * once answered or dropped); `undefined` where it is denied.
  */
 async function pathOf(chord: Host, target: Target, signal: AbortSignal): Promise<readonly PathRow[] | undefined> {
-	const { thing = "", person = "", group = "", workspace } = locateOf(target);
-	const ref = chord.hold(Locate, { workspace, thing, person, group, under: "" }, BACKGROUND_CONTEXT);
+	const { thing = NOT_ASKED.thing, person = NOT_ASKED.person, group = NOT_ASKED.group, workspace } = locateOf(target);
+	const ref = chord.hold(Locate, { workspace, thing, person, group, under: NOT_ASKED.under }, BACKGROUND_CONTEXT);
 	try {
 		// A transient failure retries and a waiting one is woken: both still load; a denial or an end answers.
 		const state = await until(

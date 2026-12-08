@@ -11,10 +11,11 @@
 // edit between them. A send not yet answered lives only in this page's memory: a page closed or loaded before it was
 // answered loses it, as p2 does.
 
-import { checkValue } from "@earendil-works/p4/v1";
+import { checkValue, type PersonId } from "@earendil-works/p4/v1";
 import { usePageState } from "@earendil-works/p4/v1/web";
 import { useMemo } from "react";
 import { Message } from "./chips.tsx";
+import { transcriptPlugin } from "./plugin.ts";
 
 /** A draft as the composer shows it. */
 export type Draft = {
@@ -33,11 +34,11 @@ export type DraftStore = {
 	/** After a send: empties the draft and clears the failure; answers the send's number, for `refused`. */
 	readonly sent: () => number;
 	/**
-	 * A send refused for `reason` (`undefined`: the placing view's notice says why): puts `message` back before the
-	 * current draft, on a line of its own, among the refused sends still whole at its start in the order they were sent
-	 * (`send`: the number `sent` answered; none: a send started elsewhere, before them all).
+	 * A send refused for `reason`: puts `message` back before the current draft, on a line of its own, among the
+	 * refused sends still whole at its start in the order they were sent (`send`: the number `sent` answered; none: a
+	 * send started elsewhere, before them all).
 	 */
-	readonly refused: (message: Message, reason: string | undefined, send?: number) => void;
+	readonly refused: (message: Message, reason: string, send?: number) => void;
 	/** A stop failed for `reason`. */
 	readonly failed: (reason: string) => void;
 	/** Closes the failure's notice. */
@@ -47,11 +48,22 @@ export type DraftStore = {
 };
 
 /** The store of `person`'s draft `draft`. */
-export function useDraftStore(person: string, draft: string): DraftStore {
-	const key = `transcript.composer.${person}.${draft}`;
+export function useDraftStore(person: PersonId, draft: string): DraftStore {
+	const key = draftKey(person, draft);
 	// Each mount makes one (cheap: localStorage is read at the first `read`); page state keeps the first.
-	const made = useMemo(() => draftStore(`p4.${key}`), [key]);
+	const made = useMemo(() => draftStore(key), [key]);
 	return usePageState(key, made)[0];
+}
+
+const COMPOSER = transcriptPlugin.id("composer");
+
+/**
+ * The key of `person`'s draft `draft`, in page state and in localStorage, both shared by every plugin (of the page,
+ * of the origin), so it starts with the plugin's name. A person's id (a UUID) holds no `:`; the draft's key, the
+ * placing view's text, comes last, so whatever it holds the key stays one person's.
+ */
+function draftKey(person: PersonId, draft: string): string {
+	return `${COMPOSER}:${person}:${draft}`;
 }
 
 const EMPTY: Message = [];

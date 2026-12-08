@@ -23,11 +23,17 @@
 // (`DefaultApp`'s `set`) gets "Use as home for everyone" for the global app home shows, while another one, or none, is
 // the default. `useSwitcherGroups` is the groups alone (the app tiles' too).
 
-import { type Context, DefaultApp, type PathRow, type Reference, withTicks } from "@earendil-works/p4/v1";
+import {
+	type Context,
+	DefaultApp,
+	type PathRow,
+	type ViewId,
+	type WorkspaceId,
+	withTicks,
+} from "@earendil-works/p4/v1";
 import {
 	Apps,
 	homePath,
-	type LiveRef,
 	type PageShown,
 	pickHomeApp,
 	type RegisteredApp,
@@ -53,7 +59,7 @@ export type SwitcherEntry =
 	| {
 			readonly kind: "root";
 			readonly app: RegisteredApp;
-			readonly root: Pick<ReachedRoot, "id" | "name">;
+			readonly root: Pick<ReachedRoot, "workspace" | "name">;
 			readonly path: string;
 			readonly key: string;
 	  };
@@ -124,7 +130,7 @@ export function useSwitcherGroups(page: PageShown): readonly SwitcherGroup[] {
  * The id of the app home resolves to with no `?app=` (the install's default `installDefault` where registered, else the
  * first global app), the things plugin's own rule; none while either is loading or with none registered.
  */
-function homeApp(apps: RegisteredApps | undefined, installDefault: string | null | undefined): string | undefined {
+function homeApp(apps: RegisteredApps | undefined, installDefault: ViewId | null | undefined): ViewId | undefined {
 	const pick = pickHomeApp(undefined, installDefault, apps);
 	return pick.kind === "app" ? pick.app.app : undefined;
 }
@@ -139,7 +145,7 @@ function usePiSettings(): string | undefined {
 	return useMemo(
 		() =>
 			info?.present === true
-				? targetPath([info.id], { kind: "workspace", workspace: info.id }, { kind: "settings" })
+				? targetPath([info.workspace], { kind: "workspace", workspace: info.workspace }, { kind: "settings" })
 				: undefined,
 		[info],
 	);
@@ -152,12 +158,12 @@ function usePiSettings(): string | undefined {
  */
 function groupsOf(
 	apps: readonly RegisteredApp[],
-	home: string | undefined,
+	home: ViewId | undefined,
 	path: readonly PathRow[],
 	target: Target | undefined,
 	reached: readonly ReachedRoot[],
 ): SwitcherGroup[] {
-	const ids = path.map(({ id }) => id);
+	const ids = path.map(({ workspace }) => workspace);
 	const appAt = (app: RegisteredApp) =>
 		target === undefined ? homePath([], app.app) : targetPath(ids, target, { kind: "app", app: app.app });
 	const global: SwitcherEntry[] = apps
@@ -172,9 +178,9 @@ function groupsOf(
 		const here = onPathEntries(app, path, appAt(app));
 		// Only the roots listed here are left out there: an inert outer root left out here (it would draw rooted at the
 		// nearer one) is listed where another of the reader's roots reaches it drawing rooted at it.
-		const listed = new Set(here.map(({ root }) => root.id));
+		const listed = new Set(here.map(({ root }) => root.workspace));
 		const there = reached
-			.filter(({ id, kind }) => kind === app.root && !listed.has(id))
+			.filter(({ workspace, kind }) => kind === app.root && !listed.has(workspace))
 			.map((root) =>
 				rootEntry(app, root, targetPath(root.opens, workspaceOf(root.opens), { kind: "app", app: app.app })),
 			);
@@ -198,26 +204,32 @@ function onPathEntries(app: RegisteredApp, path: readonly PathRow[], current: st
 		if (row.kind !== app.root) return [];
 		if (at === nearest) return [rootEntry(app, row, current)];
 		if (!row.present) return [];
-		const ids = path.slice(0, at + 1).map(({ id }) => id);
+		const ids = path.slice(0, at + 1).map(({ workspace }) => workspace);
 		return [rootEntry(app, row, targetPath(ids, workspaceOf(ids), { kind: "app", app: app.app }))];
 	});
 }
 
 /** The workspace target at the end of `ids`. */
-function workspaceOf(ids: readonly string[]): Target {
+function workspaceOf(ids: readonly WorkspaceId[]): Target {
 	return { kind: "workspace", workspace: ids.at(-1)! };
 }
 
 /** An anchored app's entry at `root`, going to `path`. */
-function rootEntry(app: RegisteredApp, root: Pick<ReachedRoot, "id" | "name">, path: string): RootEntry {
-	return { kind: "root", app, root: { id: root.id, name: root.name }, path, key: `root:${app.app}:${root.id}` };
+function rootEntry(app: RegisteredApp, root: Pick<ReachedRoot, "workspace" | "name">, path: string): RootEntry {
+	return {
+		kind: "root",
+		app,
+		root: { workspace: root.workspace, name: root.name },
+		path,
+		key: `root:${app.app}:${root.workspace}`,
+	};
 }
 
 /** The trigger's text for `page` (see the file's head). */
 function currentOf(page: PageShown, home: string, apps: string, text: ReturnType<typeof useMessageText>): string {
 	switch (page.kind) {
 		case "app": {
-			const root = page.root === null ? undefined : page.path.find(({ id }) => id === page.root);
+			const root = page.root === null ? undefined : page.path.find(({ workspace }) => workspace === page.root);
 			return root?.name ?? text(page.app.title);
 		}
 		case "target":
@@ -238,9 +250,8 @@ function useSetHome(page: PageShown): Switcher["setHome"] {
 		page.kind === "app" && page.target === undefined && page.app.root === undefined ? page.app.app : undefined;
 	// The things plugin holds `DefaultApp` for the page's life: this is that reference.
 	const held = useHeld(DefaultApp, app === undefined ? undefined : {});
-	// Live while its grant stands, a new grant rendering again (the owner flag given or taken). Remote: it has
-	// `granted`.
-	const live = useLive(held as (Reference<typeof DefaultApp> & LiveRef) | undefined);
+	// Live while its grant stands, a new grant rendering again (the owner flag given or taken).
+	const live = useLive(held);
 	const current = useWatch(held?.app);
 	const setter = held !== undefined && live !== undefined ? withTicks(held, "set") : undefined;
 	if (setter === undefined || app === undefined || current === undefined || current === app) return undefined;

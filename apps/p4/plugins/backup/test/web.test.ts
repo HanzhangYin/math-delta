@@ -10,9 +10,18 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { BackupKind, BACKGROUND_CONTEXT as context, ThisDevice, until } from "@earendil-works/p4/v1";
+import {
+	BackupKind,
+	BACKGROUND_CONTEXT as context,
+	epochNow,
+	type KindName,
+	sessionOf,
+	type ThingId,
+	ThisDevice,
+	until,
+} from "@earendil-works/p4/v1";
 import { OneThing } from "@earendil-works/p4/v1/server";
-import { BROWSER_SKIP, SHOTS } from "@earendil-works/p4/v1/testing";
+import { BROWSER_SKIP, ids, SHOTS } from "@earendil-works/p4/v1/testing";
 import { eventually, within } from "../../../test/until.ts";
 import { ThingsStore } from "../../things/contract.server.ts";
 import { BY } from "../../things/test/kind-server.ts";
@@ -33,7 +42,7 @@ function setValue(selector: string, value: string): string {
 }
 
 /** The one thing of `kind` in `w`'s Pi, once made. */
-async function one(w: PageWorld, kind: string): Promise<string> {
+async function one(w: PageWorld, kind: KindName): Promise<ThingId> {
 	const ref = await w.page.server.host.get(OneThing, { kind }, context);
 	return until(ref.thing, (id) => id !== "", within(`the one ${kind}`, context));
 }
@@ -42,7 +51,7 @@ describe("the backup plugin's page side", { skip: BROWSER_SKIP }, () => {
 	for (const { viewport, colorScheme } of LOOKS) {
 		const look = `${viewport.phone ? "phone" : "desktop"}, ${colorScheme}`;
 		it(`the owner turns backup on and chooses a folder in its Settings (${look})`, async () => {
-			const w = await pageWorld({ role: "owner", viewport, colorScheme });
+			const w = await pageWorld({ as: "owner", viewport, colorScheme });
 			const folder = await mkdtemp(join(tmpdir(), "p4-backup-web-"));
 			try {
 				const [backup, device] = [await one(w, BackupKind.name), await one(w, ThisDevice.name)];
@@ -51,7 +60,7 @@ describe("the backup plugin's page side", { skip: BROWSER_SKIP }, () => {
 				await w.shows("[data-backup-settings]");
 				// A fixed thing of Pi: no Remove or Delete in its Settings, the things layer's line saying why.
 				await w.shows("[data-things-fixed-line]");
-				assert.equal(await w.gone("[data-things-unlink]"), true);
+				assert.equal(await w.gone("[data-things-delete]"), true);
 				await w.page.browser.click("[data-backup-enabled]");
 				await until(store.enabled, (on) => on, within("backup on", context));
 				await w.page.browser.click("[data-backup-machine]");
@@ -72,15 +81,23 @@ describe("the backup plugin's page side", { skip: BROWSER_SKIP }, () => {
 				const session = await w.page.server.host.root(async (ctx) => {
 					const things = await ctx.get(ThingsStore, {});
 					const input = { model: null, location: null };
-					return things.makeWorkspace(
-						{ kind: "sessions.session", workspace: w.pi, name: "Tax notes", input, by: BY },
-						ctx,
+					return sessionOf(
+						await things.makeWorkspace(
+							{
+								kind: ids.kind("p4.sessions.session"),
+								workspace: w.pi,
+								name: "Tax notes",
+								input,
+								by: BY,
+							},
+							ctx,
+						),
 					);
 				}, context);
 				await w.page.server.host.root(
 					async (ctx) =>
 						(await ctx.get(SessionBackup, {})).report(
-							{ status: { state: { kind: "synced" }, at: Date.now() }, target: chosen!.id },
+							{ status: { state: { kind: "synced" }, reportedAt: epochNow() }, target: chosen!.target },
 							ctx,
 						),
 					context,

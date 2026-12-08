@@ -6,30 +6,42 @@
 // the tree.
 
 import { Button, ContextMenu, Field, IconButton, Input, Menu, Stack, Text } from "@earendil-works/elanor-react";
-import { type Context, type Reference, type ThingListRow, type Workspace, withTicks } from "@earendil-works/p4/v1";
+import {
+	type ArchivedRow,
+	type Context,
+	type Reference,
+	type ThingListRow,
+	type Workspace,
+	type WorkspaceId,
+	withTicks,
+} from "@earendil-works/p4/v1";
 import {
 	AddThing,
 	type DragProps,
 	Invite,
 	ManageDialog,
 	MoreHorizIcon,
-	messageOf,
-	type Sheet,
 	SheetFrame,
 	useAction,
+	useDialog,
+	useLongPress,
 	useMessages,
+	useNames,
 	usePopup,
 	useSheet,
 	useWatch,
 } from "@earendil-works/p4/v1/web";
-import { type PointerEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useState } from "react";
 import styles from "./admin.module.css";
 import { useAdmin } from "./admin-context.ts";
 import { messages } from "./messages.ts";
 
-/** One action of a node: its label, and what it does (`open` navigates; `do` opens a dialog or calls). */
+/**
+ * One action of a node: its name (its `data-admin-action` hook), its label, and what it does (`open` navigates; `do`
+ * opens a dialog or calls).
+ */
 export type ActionItem = {
-	readonly id: string;
+	readonly action: string;
 	readonly label: string;
 	readonly kind: "open" | "do";
 	readonly run: () => void;
@@ -109,7 +121,7 @@ function DesktopActions({
 						<Menu.Positioner align="end" sideOffset={4}>
 							<Menu.Popup data-admin-menu="">
 								{items.map((item) => (
-									<Menu.Item data-admin-action={item.id} key={item.id} onClick={item.run}>
+									<Menu.Item data-admin-action={item.action} key={item.action} onClick={item.run}>
 										{item.label}
 									</Menu.Item>
 								))}
@@ -122,7 +134,7 @@ function DesktopActions({
 				<ContextMenu.Positioner>
 					<ContextMenu.Popup data-admin-context-menu="">
 						{items.map((item) => (
-							<ContextMenu.Item data-admin-action={item.id} key={item.id} onClick={item.run}>
+							<ContextMenu.Item data-admin-action={item.action} key={item.action} onClick={item.run}>
 								{item.label}
 							</ContextMenu.Item>
 						))}
@@ -170,9 +182,9 @@ function PhoneActions({
 						{items.map((item) => (
 							<Button
 								className={styles.touch}
-								data-admin-action={item.id}
+								data-admin-action={item.action}
 								hierarchy="tertiary"
-								key={item.id}
+								key={item.action}
 								onClick={() => {
 									if (item.kind === "do") sheet.close();
 									item.run();
@@ -191,48 +203,9 @@ function PhoneActions({
 /** The actions sheet's id (ids are each hook's own). */
 const ACTIONS = "actions";
 
-/** How long a press lasts before it opens the actions, in ms. */
-const LONG_PRESS_MS = 500;
-
-/**
- * A long press on an element: `onLong` after `LONG_PRESS_MS` of a touch or pen held still; the click that ends it is
- * swallowed, and so is the browser's own long-press menu.
- */
-function useLongPress(onLong: () => void) {
-	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-	const fired = useRef(false);
-	const cancel = () => {
-		clearTimeout(timer.current);
-		timer.current = undefined;
-	};
-	// A press still held when the row goes fires nothing.
-	useEffect(() => () => clearTimeout(timer.current), []);
-	return {
-		onPointerDown: (event: PointerEvent) => {
-			if (event.pointerType === "mouse") return;
-			fired.current = false;
-			cancel();
-			timer.current = setTimeout(() => {
-				fired.current = true;
-				onLong();
-			}, LONG_PRESS_MS);
-		},
-		onPointerUp: cancel,
-		onPointerCancel: cancel,
-		onPointerLeave: cancel,
-		onClickCapture: (event: { preventDefault(): void; stopPropagation(): void }) => {
-			if (!fired.current) return;
-			fired.current = false;
-			event.preventDefault();
-			event.stopPropagation();
-		},
-		onContextMenu: (event: { preventDefault(): void }) => event.preventDefault(),
-	};
-}
-
-/** A workspace node as its actions need it: its id and name, its reference, its parent's, whether present there. */
+/** A workspace node as its actions need it: the workspace and its name, its reference, its parent's, whether present there. */
 export type WorkspaceNodeRef = {
-	readonly id: string;
+	readonly workspace: WorkspaceId;
 	readonly name: string;
 	readonly ws: Reference<typeof Workspace> | undefined;
 	readonly parent: Reference<typeof Workspace> | undefined;
@@ -241,58 +214,57 @@ export type WorkspaceNodeRef = {
 
 /** A dialog a workspace node's action opened. */
 type WorkspaceDialog =
-	| { readonly kind: "add"; readonly part: "make" | "link" }
+	| { readonly kind: "add" }
 	| { readonly kind: "rename" }
 	| { readonly kind: "delete" }
-	| { readonly kind: "whoMay" }
+	| { readonly kind: "share" }
 	| { readonly kind: "invite" }
 	| { readonly kind: "makeGroup" };
 
 /**
- * A workspace node's actions (an inert one has none): Open, New, Add existing, Rename, Move to, Archive, Delete, Who
- * may, Invite, Make group, each by its tick (Rename by the parent's Rename; Move to, Archive and Delete by the parent's
- * Link; Move to checks the destination's in its dialog).
+ * A workspace node's actions (an inert one has none): Open, New, Rename, Move to, Archive, Delete, Share, Invite,
+ * Make group, each by its tick (Rename by its own Rename; Move to, Archive and Delete by the parent's Move; Move to
+ * checks the destination's in its dialog; Invite and Make group by its Share).
  */
 export function useWorkspaceActions(node: WorkspaceNodeRef): Actions {
 	const { t } = useMessages(messages);
 	const admin = useAdmin();
 	const [dialog, setDialog] = useState<WorkspaceDialog | undefined>(undefined);
 	const makes = useWatch(node.ws?.makes);
-	// Its kind and its parent's id, for Move to, from its own info (a phone's level row has no row kind or path to pass).
+	// Its kind and its parent's workspace, for Move to, from its own info (a phone's level row has no row kind or path to pass).
 	const info = useWatch(node.ws?.info);
-	const { id, name, ws, parent } = node;
+	const { workspace, name, ws, parent } = node;
 	if (!node.present || ws === undefined) return { items: [], dialog: null };
-	const link = withTicks(ws, "link");
-	const people = withTicks(ws, "managePeople");
-	const parentLink = parent && withTicks(parent, "link");
-	const parentRename = parent && withTicks(parent, "rename");
+	const people = withTicks(ws, "share");
+	const rename = withTicks(ws, "rename");
+	const parentMove = parent && withTicks(parent, "move");
 	const opened = (next: WorkspaceDialog) => () => setDialog(next);
 	const ended = (shown: WorkspaceDialog) => () => setDialog((now) => (now === shown ? undefined : now));
 	const items: ActionItem[] = [
-		{ id: "open", label: t("open"), kind: "open", run: () => admin.open({ kind: "workspace", workspace: id }) },
+		{ action: "open", label: t("open"), kind: "open", run: () => admin.open({ kind: "workspace", workspace }) },
 	];
 	if (makes !== undefined && makes.length > 0)
-		items.push({ id: "new", label: t("newThing"), kind: "do", run: opened({ kind: "add", part: "make" }) });
-	if (link) items.push({ id: "add", label: t("addExisting"), kind: "do", run: opened({ kind: "add", part: "link" }) });
-	if (parentRename) items.push({ id: "rename", label: t("rename"), kind: "do", run: opened({ kind: "rename" }) });
-	if (parentLink) {
+		items.push({ action: "new", label: t("newThing"), kind: "do", run: opened({ kind: "add" }) });
+	if (rename) items.push({ action: "rename", label: t("rename"), kind: "do", run: opened({ kind: "rename" }) });
+	if (parentMove) {
 		// The app's dialog (`admin.move`): this node leaves its level when the move commits.
 		if (info?.present === true && info.parent !== null) {
-			const target = { parent: info.parent, workspace: id, kind: info.kind };
-			items.push({ id: "move", label: t("moveTo"), kind: "do", run: () => admin.move(target) });
+			const target = { moving: "workspace", parent: info.parent, workspace, kind: info.kind } as const;
+			items.push({ action: "move", label: t("moveTo"), kind: "do", run: () => admin.move(target) });
 		}
 		items.push({
-			id: "archive",
+			action: "archive",
 			label: t("archive"),
 			kind: "do",
-			run: () => admin.run((ctx) => parentLink.archiveWorkspace({ workspace: id, archived: true }, ctx)),
+			run: () => admin.run((ctx) => parentMove.archiveWorkspace({ workspace, archived: true }, ctx)),
 		});
-		items.push({ id: "delete", label: t("delete"), kind: "do", run: opened({ kind: "delete" }) });
+		items.push({ action: "delete", label: t("delete"), kind: "do", run: opened({ kind: "delete" }) });
 	}
-	items.push({ id: "whoMay", label: t("whoMay"), kind: "do", run: opened({ kind: "whoMay" }) });
+	// Share for everyone present (its list read only), with role menus for a Share holder.
+	items.push({ action: "share", label: t("share"), kind: "do", run: opened({ kind: "share" }) });
 	if (people) {
-		items.push({ id: "invite", label: t("invite"), kind: "do", run: opened({ kind: "invite" }) });
-		items.push({ id: "makeGroup", label: t("makeGroup"), kind: "do", run: opened({ kind: "makeGroup" }) });
+		items.push({ action: "invite", label: t("invite"), kind: "do", run: opened({ kind: "invite" }) });
+		items.push({ action: "makeGroup", label: t("makeGroup"), kind: "do", run: opened({ kind: "makeGroup" }) });
 	}
 	return { items, dialog: dialog === undefined ? null : workspaceDialog(dialog) };
 
@@ -302,44 +274,39 @@ export function useWorkspaceActions(node: WorkspaceNodeRef): Actions {
 			case "add":
 				return (
 					<AddThing
-						part={shown.part}
-						workspace={id}
+						workspace={workspace}
 						onClose={close}
-						// The made or linked one's tab opens at once, whichever level shows (its row follows).
-						onAdded={(made, what) => {
+						// The made one's tab opens at once, whichever level shows (its row follows).
+						onAdded={(added) => {
 							close();
-							admin.open(
-								what === "workspace"
-									? { kind: "workspace", workspace: made }
-									: { kind: "thing", workspace: id, thing: made },
-							);
+							admin.open(added.kind === "workspace" ? added : { kind: "thing", workspace, thing: added.thing });
 						}}
 					/>
 				);
 			case "rename":
-				return parentRename ? (
+				return rename ? (
 					<NameDialog
 						title={t("rename")}
 						label={t("name")}
 						initial={name}
 						onClose={close}
-						onSave={(next, ctx) => parentRename.renameWorkspace({ workspace: id, name: next }, ctx)}
+						onSave={(next, ctx) => rename.setName({ name: next }, ctx)}
 					/>
 				) : null;
 			case "delete":
-				return parentLink ? (
+				return parentMove ? (
 					<ConfirmDialog
 						title={t("delete")}
 						text={t("confirmDeleteWorkspace", name)}
 						confirm={t("delete")}
 						onClose={close}
-						onConfirm={(ctx) => parentLink.removeWorkspace({ workspace: id }, ctx).then((): Confirmed => "done")}
+						onConfirm={(ctx) => parentMove.removeWorkspace({ workspace }, ctx)}
 					/>
 				) : null;
-			case "whoMay":
-				return <ManageDialog workspace={id} part="share" thing={id} onClose={close} />;
+			case "share":
+				return <ManageDialog workspace={workspace} part="share" onClose={close} />;
 			case "invite":
-				return <Invite workspace={id} onClose={close} />;
+				return <Invite workspace={workspace} onClose={close} />;
 			case "makeGroup":
 				return people ? (
 					<NameDialog
@@ -354,52 +321,57 @@ export function useWorkspaceActions(node: WorkspaceNodeRef): Actions {
 	}
 }
 
-/** A thing row in a workspace, as its actions need it: the workspace, its reference, the row, whether its only link. */
+/** A thing row in a workspace, as its actions need it: the workspace, its reference, the row. */
 export type ThingRowRef = {
-	readonly workspace: string;
+	readonly workspace: WorkspaceId;
 	readonly ws: Reference<typeof Workspace>;
 	readonly row: ThingListRow;
-	readonly onlyHere: boolean;
 };
 
 /** A dialog a thing row's action opened. */
-type ThingDialog =
-	| { readonly kind: "rename" }
-	| { readonly kind: "unlink"; readonly expect: "remove" | "delete" }
-	| { readonly kind: "whoMay" };
+type ThingDialog = { readonly kind: "rename" } | { readonly kind: "delete" } | { readonly kind: "share" };
 
 /**
- * A thing row's actions: Open (a bare row: for a Manage ticks holder, its Who may), Rename and Delete or Remove from
- * here (linked here; not for a fixed thing), Who may (read only without Manage ticks; a bare row's for its holder).
+ * A thing row's actions: Open (a row the reader isn't let in on opens its Settings: they manage it there), Rename,
+ * Move to and Delete (living here; Move to and Delete not for a fixed thing; Rename and Move to on a row let in on), and
+ * Share: on a row let in on (read only without Share), on one they manage only where they may change its roles (Share
+ * here and where it lives).
  */
-export function useThingActions({ workspace, ws, row, onlyHere }: ThingRowRef): Actions {
+export function useThingActions({ workspace, ws, row }: ThingRowRef): Actions {
 	const { t } = useMessages(messages);
 	const admin = useAdmin();
+	const names = useNames();
 	const [dialog, setDialog] = useState<ThingDialog | undefined>(undefined);
-	const manages = withTicks(ws, "manageTicks") !== undefined;
 	const rename = withTicks(ws, "rename");
-	const link = withTicks(ws, "link");
+	const move = withTicks(ws, "move");
 	const here = row.from === null;
-	const target = { kind: "thing", workspace, thing: row.id } as const;
+	const target = { kind: "thing", workspace, thing: row.thing } as const;
 	const opened = (next: ThingDialog) => () => setDialog(next);
-	const items: ActionItem[] = [];
-	if (row.letIn || manages)
-		items.push({
-			id: "open",
+	// A row the reader isn't let in on is one they manage here (Move, Hide or Share): it opens its Settings.
+	const items: ActionItem[] = [
+		{
+			action: "open",
 			label: t("open"),
 			kind: "open",
 			run: () => admin.open(target, row.letIn ? undefined : "settings"),
-		});
+		},
+	];
 	if (row.letIn && here && rename)
-		items.push({ id: "rename", label: t("rename"), kind: "do", run: opened({ kind: "rename" }) });
-	if (here && !row.fixed && link)
-		items.push(
-			onlyHere
-				? { id: "delete", label: t("delete"), kind: "do", run: opened({ kind: "unlink", expect: "delete" }) }
-				: { id: "remove", label: t("remove"), kind: "do", run: opened({ kind: "unlink", expect: "remove" }) },
-		);
-	if (row.letIn || manages)
-		items.push({ id: "whoMay", label: t("whoMay"), kind: "do", run: opened({ kind: "whoMay" }) });
+		items.push({ action: "rename", label: t("rename"), kind: "do", run: opened({ kind: "rename" }) });
+	if (row.letIn && here && !row.fixed && move) {
+		const moving = {
+			moving: "thing",
+			from: workspace,
+			thing: row.thing,
+			name: names.thing(row.kind, row.name),
+		} as const;
+		items.push({ action: "move", label: t("moveTo"), kind: "do", run: () => admin.move(moving) });
+	}
+	if (here && !row.fixed && move)
+		items.push({ action: "delete", label: t("delete"), kind: "do", run: opened({ kind: "delete" }) });
+	// Share on a row let in on (read only without Share), and on a bare row where the World says the reader may share it.
+	if (row.letIn || row.shares)
+		items.push({ action: "share", label: t("share"), kind: "do", run: opened({ kind: "share" }) });
 	return { items, dialog: dialog === undefined ? null : thingDialog(dialog) };
 
 	function thingDialog(shown: ThingDialog): ReactNode {
@@ -412,60 +384,49 @@ export function useThingActions({ workspace, ws, row, onlyHere }: ThingRowRef): 
 						label={t("name")}
 						initial={row.name}
 						onClose={close}
-						onSave={(next, ctx) => rename.renameThing({ thing: row.id, name: next }, ctx)}
+						onSave={(next, ctx) => rename.renameThing({ thing: row.thing, name: next }, ctx)}
 					/>
 				) : null;
-			case "unlink":
-				return link ? (
+			case "delete":
+				return move ? (
 					<ConfirmDialog
-						key={shown.expect}
-						title={shown.expect === "delete" ? t("delete") : t("remove")}
-						text={
-							shown.expect === "delete" ? t("confirmDeleteThing", row.name) : t("confirmRemoveThing", row.name)
-						}
-						confirm={shown.expect === "delete" ? t("delete") : t("remove")}
+						title={t("delete")}
+						text={t("confirmDeleteThing", row.name)}
+						confirm={t("delete")}
 						onClose={close}
-						onConfirm={async (ctx): Promise<Confirmed> => {
-							try {
-								const answer = await link.unlinkThing({ thing: row.id, expect: shown.expect }, ctx);
-								admin.marks.say(answer.kind === "deleted" ? t("deleted", row.name) : t("removed", row.name));
-								return "done";
-							} catch (failure) {
-								// What was the second link is the last one now: ask again, with Delete.
-								if (shown.expect !== "remove" || messageOf(failure)?.key !== "lastLink") throw failure;
-								setDialog({ kind: "unlink", expect: "delete" });
-								return "asked";
-							}
+						onConfirm={async (ctx) => {
+							await move.removeThing({ thing: row.thing }, ctx);
+							admin.marks.say(t("deleted", row.name));
 						}}
 					/>
 				) : null;
-			case "whoMay":
-				return <ManageDialog workspace={workspace} part="share" thing={row.id} onClose={close} />;
+			case "share":
+				return <ManageDialog workspace={workspace} part="share" thing={row.thing} onClose={close} />;
 		}
 	}
 }
 
-/** An archived row's actions, for a Link holder in its fold's workspace: Restore and Delete. */
+/** An archived row's actions, for a Move holder in its fold's workspace: Restore and Delete. */
 export function useArchivedActions({
 	ws,
 	row,
 }: {
 	readonly ws: Reference<typeof Workspace>;
-	readonly row: { readonly id: string; readonly name: string };
+	readonly row: Pick<ArchivedRow, "workspace" | "name">;
 }): Actions {
 	const { t } = useMessages(messages);
 	const admin = useAdmin();
 	const [deleting, setDeleting] = useState(false);
-	const link = withTicks(ws, "link");
-	if (!link) return { items: [], dialog: null };
+	const move = withTicks(ws, "move");
+	if (!move) return { items: [], dialog: null };
 	const items: ActionItem[] = [
 		{
-			id: "restore",
+			action: "restore",
 			label: t("restore"),
 			kind: "do",
-			run: () => admin.run((ctx) => link.archiveWorkspace({ workspace: row.id, archived: false }, ctx)),
+			run: () => admin.run((ctx) => move.archiveWorkspace({ workspace: row.workspace, archived: false }, ctx)),
 		},
-		{ id: "delete", label: t("delete"), kind: "do", run: () => setDeleting(true) },
+		{ action: "delete", label: t("delete"), kind: "do", run: () => setDeleting(true) },
 	];
 	return {
 		items,
@@ -475,24 +436,11 @@ export function useArchivedActions({
 				text={t("confirmDeleteWorkspace", row.name)}
 				confirm={t("delete")}
 				onClose={() => setDeleting(false)}
-				onConfirm={(ctx) => link.removeWorkspace({ workspace: row.id }, ctx).then((): Confirmed => "done")}
+				onConfirm={(ctx) => move.removeWorkspace({ workspace: row.workspace }, ctx)}
 			/>
 		) : null,
 	};
 }
-
-/** A dialog's sheet: open from its mount; `onClose` once its sheet ended (closed, Back, cancelled, never opened). */
-function useDialog(onClose: () => void): { readonly sheet: Sheet; readonly open: boolean } {
-	const sheet = useSheet();
-	const closed = useRef(onClose);
-	closed.current = onClose;
-	// biome-ignore lint/correctness/useExhaustiveDependencies: opened once, at the mount.
-	useEffect(() => sheet.open(DIALOG, { ended: () => closed.current() }), []);
-	return { sheet, open: sheet.isOpen(DIALOG) };
-}
-
-/** A dialog's one sheet id. */
-const DIALOG = "dialog";
 
 /** A name to give (Rename, Make group): a field, Save; a refusal shown as the server words it. */
 function NameDialog({
@@ -551,12 +499,9 @@ function NameDialog({
 	);
 }
 
-/** What a confirm's call answers: done (the sheet closes), or asked (another dialog took its place). */
-type Confirmed = "done" | "asked";
-
 /**
- * A confirm (Delete, Remove from here): its text, naming no counts, and the button; `onConfirm` answers `done` (the
- * sheet closes) or `asked` (another dialog took its place); a refusal shown as the server words it.
+ * A confirm (Delete): its text, naming no counts, and the button; the sheet closes once `onConfirm` is done; a refusal
+ * shown as the server words it.
  */
 function ConfirmDialog({
 	title,
@@ -568,7 +513,7 @@ function ConfirmDialog({
 	readonly title: string;
 	readonly text: string;
 	readonly confirm: string;
-	readonly onConfirm: (ctx: Context) => Promise<Confirmed>;
+	readonly onConfirm: (ctx: Context) => Promise<unknown>;
 	readonly onClose: () => void;
 }) {
 	const { t } = useMessages(messages);
@@ -587,7 +532,8 @@ function ConfirmDialog({
 						semantic="negative"
 						onClick={() =>
 							action.run(async (ctx) => {
-								if ((await onConfirm(ctx)) === "done") sheet.close();
+								await onConfirm(ctx);
+								sheet.close();
 							})
 						}
 					>

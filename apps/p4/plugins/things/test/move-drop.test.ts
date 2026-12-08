@@ -5,7 +5,8 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { BROWSER_SKIP } from "@earendil-works/p4/v1/testing";
+import type { WorkspaceId } from "@earendil-works/p4/v1";
+import { BROWSER_SKIP, ids } from "@earendil-works/p4/v1/testing";
 import { eventually } from "../../../test/until.ts";
 import { type PageWorld, pageWorld } from "./page-world.ts";
 
@@ -13,13 +14,13 @@ import { type PageWorld, pageWorld } from "./page-world.ts";
 const PLUGINS = ["test/plugins/move-probe"];
 
 /** `workspace`'s parent as stored. */
-function parentOf(w: PageWorld, workspace: string): Promise<string | undefined> {
+function parentOf(w: PageWorld, workspace: WorkspaceId): Promise<string | undefined> {
 	return w.store(async (store, ctx) => (await store.workspaces.one.page({ workspace }, 1, ctx)).items[0]?.parent);
 }
 
 describe("useMoveDrop", { skip: BROWSER_SKIP }, () => {
 	it("moves at once when the move takes nothing, with a notice whose Undo moves it back", async () => {
-		const w = await pageWorld({ role: "owner", plugins: PLUGINS });
+		const w = await pageWorld({ as: "owner", plugins: PLUGINS });
 		try {
 			const a = await w.workspace("A", w.team);
 			const b = await w.workspace("B", w.team);
@@ -28,12 +29,12 @@ describe("useMoveDrop", { skip: BROWSER_SKIP }, () => {
 			await w.shows("[data-things-moved]");
 			assert.ok(await w.gone("[data-things-move]"), "no dialog for a move that takes nothing");
 			await eventually(
-				() => parentOf(w, a),
+				() => parentOf(w, ids.workspace(a)),
 				(parent) => parent === b,
 			);
 			await w.page.browser.click("[data-things-moved-undo]");
 			await eventually(
-				() => parentOf(w, a),
+				() => parentOf(w, ids.workspace(a)),
 				(parent) => parent === w.team,
 			);
 			await w.page.browser.wait(`document.querySelector("[data-things-moved]") === null`);
@@ -44,7 +45,7 @@ describe("useMoveDrop", { skip: BROWSER_SKIP }, () => {
 	});
 
 	it("opens the dialog on the destination when an option is on by default", async () => {
-		const w = await pageWorld({ role: "owner", plugins: PLUGINS });
+		const w = await pageWorld({ as: "owner", plugins: PLUGINS });
 		try {
 			const a = await w.workspace("A", w.team);
 			await w.workspace("B", w.team);
@@ -53,21 +54,21 @@ describe("useMoveDrop", { skip: BROWSER_SKIP }, () => {
 			await w.shows("[data-things-move], [data-things-moved]");
 			assert.ok(await w.gone("[data-things-moved]"), "an option on by default: the dialog, no move at once");
 			await w.shows(`[data-things-move-option="probeStep"][data-checked]`);
-			assert.equal(await parentOf(w, a), w.team);
+			assert.equal(await parentOf(w, ids.workspace(a)), w.team);
 		} finally {
 			await w.close();
 		}
 	});
 
-	it("shows a refused move's refusal: a member without Link where it is", async () => {
-		const w = await pageWorld({ plugins: PLUGINS });
+	it("shows a refused move's refusal: a Participant (no Move) where it is", async () => {
+		const w = await pageWorld({ as: "participant", plugins: PLUGINS });
 		try {
 			const a = await w.workspace("A", w.team);
 			await w.workspace("B", w.team);
 			await w.probe("tree");
 			await w.page.browser.click(`[data-drop="A>B"]`);
 			await w.page.browser.wait(`document.querySelector("[data-move-error]").textContent !== ""`);
-			assert.equal(await parentOf(w, a), w.team);
+			assert.equal(await parentOf(w, ids.workspace(a)), w.team);
 		} finally {
 			await w.close();
 		}

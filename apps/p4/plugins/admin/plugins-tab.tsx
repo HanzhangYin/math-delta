@@ -1,9 +1,9 @@
-// The owner's Plugins tab (target §21, "Super Admin", Plugins): the control plugin's `control.plugins`, for the owner
-// only. Each plugin with its root and state (`pluginState` over `failingPlugins`: needs install, failed with changed
-// since, changed, loaded), Apply, what fails now on each running host with each failure's lines as Chord gives them,
-// the last apply's outcome per host, discovery's problems, and the "Restart needed" banner with the changed base files.
-// Anyone else sees "Not available" (the object admits only an owner, so nobody else holds it). The banner is a stand-in
-// built from Elanor's Card until Elanor has a banner.
+// The owner's Plugins tab (target §21, "Super Admin", Plugins): the control plugin's
+// `p4.control.plugins`, for the owner only. Each plugin with its root and state (`pluginState` over
+// `failingPlugins`: needs install, failed with changed since, changed, loaded), Apply, what fails now on each running
+// host with each failure's lines as Chord gives them, the last apply's outcome per host, discovery's problems, and the
+// "Restart needed" banner with the changed base files. Anyone else sees "Not available" (the object admits only an
+// owner, so nobody else holds it). The banner is a stand-in built from Elanor's Card until Elanor has a banner.
 
 import { Button, Card, Heading, InlineCode, List, Stack, Text } from "@earendil-works/elanor-react";
 import {
@@ -16,7 +16,7 @@ import {
 	type Reference,
 	type RunningHost,
 } from "@earendil-works/p4/v1";
-import { type LiveRef, useAction, useHeld, useLive, useMessages, useWatch } from "@earendil-works/p4/v1/web";
+import { useAction, useHeld, useLive, useMessages, useWatch } from "@earendil-works/p4/v1/web";
 import styles from "./admin.module.css";
 import { useAdmin } from "./admin-context.ts";
 import { messages } from "./messages.ts";
@@ -28,7 +28,7 @@ export function PluginsTab() {
 	// Only an owner asks: the object admits nobody else. The tab reads the followed plugins and problems: the hold
 	// names them, so the first answer carries them.
 	const held = useHeld(ControlPlugins, owner ? {} : undefined, { follow: ["plugins", "problems"] });
-	const ref = useLive(held as (Reference<typeof ControlPlugins> & LiveRef) | undefined);
+	const ref = useLive(held);
 	// Nothing while the person loads: an owner's cold load never shows "Not available" first.
 	if (owner === undefined) return null;
 	if (!owner) return <NotAvailable />;
