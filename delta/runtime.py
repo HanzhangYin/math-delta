@@ -293,9 +293,11 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                 peer_dirs = []
                 if c['mode'] == 'swarm':
                     lane, assignment = swarm.dispatch(db, available, occupied)
-                    board = swarm.offers(db, used, exclude=in_flight_previews.values())
+                    board = swarm.offers(db, used, exclude=in_flight_previews.values(), lane=lane)
                     if not assignment:
-                        preview = next((q for q in board if q['lane'] != lane), None)
+                        preview = next((q for q in board if q.get('needs_audit') and q.get('audit_lane') != lane), None)
+                        if preview is None:
+                            preview = next((q for q in board if not q.get('needs_audit') and q['lane'] != lane), None)
                         peer_dirs = swarm.peer_directions(db, lane)
                 else:
                     lane = min(available, key=lambda i: (occupied.get(i, 0), i))
@@ -340,7 +342,9 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                     step_reserve = 1
                 offered = None
                 if board is not None:
-                    request['prompt'] += '\n' + swarm.guide(board, assignment, preview, peer_directions=peer_dirs)
+                    request['prompt'] += '\n' + swarm.guide(
+                        board, assignment, preview, peer_directions=peer_dirs, attempt_count=used,
+                    )
                     offered = [entry['origin'] for entry in board]
                 key = archive.reserve(db, lane, shown, request, assignment, offered, preview)
                 if use_default_ask:

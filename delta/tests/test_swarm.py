@@ -156,3 +156,101 @@ class Swarm(unittest.IsolatedAsyncioTestCase):
         self.assertIn('trajectory 2 of 3', seen_prompts[1])
         self.assertIn('Cubature degree bound', seen_prompts[0])
         self.assertIn('Cubature degree bound', seen_prompts[1])
+
+    async def test_proof_candidate_audit_gate_blocks_self_audit_and_handles_refute_then_audit(self):
+        cfg = dict(self.cfg, lanes=2, concurrency=1, calls=5)
+        prompts = []
+        replies = iter([
+            # Attempt 1 (lane 0): post question #1.
+            dict(claim='Open question.', argument='Setup.', propose='Prove lemma L.'),
+            # Attempt 2 (lane 1): claim to address #1 with a proof-candidate -> enters audit_pending.
+            dict(take=1, kind='proof-candidate', claim='Proof of L.', argument='Step 1..3.', outcome='addressed'),
+            # Attempt 3 (lane 0): gets adversarial audit preview for #1, refutes it -> re-opens #1.
+            dict(take=1, kind='refutation-candidate', claim='Counterexample to step 2.', argument='Fails at n=4.', outcome='refuted'),
+            # Attempt 4 (lane 1): revised proof-candidate -> enters audit_pending again.
+            dict(take=1, kind='proof-candidate', claim='Fixed proof of L.', argument='Added n>=5 hypothesis.', outcome='addressed'),
+            # Attempt 5 (lane 0): audits and confirms -> closes #1.
+            dict(take=1, kind='observation', claim='Verified every step.', argument='Checked n>=5.', outcome='audited'),
+        ])
+
+        async def reply(request):
+            prompts.append(request['prompt'])
+            return dict(text=json.dumps(next(replies)), usage={})
+
+        with closing(archive.connect(self.path)) as db:
+            archive.create(db, cfg)
+            # Run 2 attempts first to inspect audit_pending state and self-audit blocking.
+            self.assertEqual(await runtime.run(db, reply, turn_limit=2), '')
+            q, = swarm.board_status(db)
+            self.assertEqual((q['state'], q['needs_audit'], q['audit_target']), ('audit_pending', 1, 2))
+            self.assertEqual(archive.cards(db)[1]['outcome'], 'unverified')
+            self.assertTrue(archive.cards(db)[1]['audit_pending'])
+            # Author's own lane (lane 1) must not see its own proof-candidate in offers.
+            self.assertEqual(swarm.offers(db, 2, lane=1), [])
+            self.assertEqual([o['origin'] for o in swarm.offers(db, 2, lane=0)], [1])
+
+            # Run attempt 3 (lane 0 refutes) -> question re-opens cleanly.
+            self.assertEqual(await runtime.run(db, reply, turn_limit=1), '')
+            self.assertIn('Adversarial audit requested for proof-candidate #2', prompts[2])
+            q, = swarm.board_status(db)
+            self.assertEqual((q['state'], q['needs_audit'], q['latest_result']), ('open', 0, 3))
+            self.assertEqual(archive.cards(db)[2]['outcome'], 'refuted')
+
+            # Run attempts 4 and 5 -> revised proof enters audit_pending and lane 0 closes it as audited.
+            self.assertEqual(await runtime.run(db, reply), '')
+            self.assertIn('Adversarial audit requested for proof-candidate #4', prompts[4])
+            q, = swarm.board_status(db)
+            self.assertEqual((q['state'], q['closed'], q['needs_audit'], q['latest_result']), ('addressed', 1, 0, 5))
+            self.assertEqual(archive.cards(db)[4]['outcome'], 'audited')
+
+    def test_branch_depth_damping_alignment_prompts_and_legacy_migration(self):
+        with closing(archive.connect(self.path)) as db:
+            # Build a legacy schema without needs_audit/audit_target/branch_depth to verify migration.
+            db.executescript(archive.SCHEMA + '''
+                CREATE TABLE questions(
+                    origin INTEGER PRIMARY KEY,
+                    question TEXT NOT NULL,
+                    claimed_by INTEGER REFERENCES attempts(id),
+                    worker INTEGER REFERENCES attempts(id),
+                    latest_result INTEGER REFERENCES attempts(id),
+                    closed INTEGER NOT NULL DEFAULT 0
+                );
+            ''')
+            with db:
+                db.execute('INSERT INTO settings VALUES (?)', (archive.pack(self.cfg),))
+            # Read-only board_status works before migration.
+            self.assertEqual(swarm.board_status(db), [])
+            archive.ensure_records(db)
+
+            def finish(lane, **fields):
+                k = archive.reserve(db, lane, [], dict(prompt='p'))
+                archive.finish(db, k, self.cfg, json.dumps(dict(claim='c', argument='a', **fields)), {}, [])
+                return k
+
+            # Root shallow question #1 (depth 0) on lane 0.
+            q_shallow = finish(0, propose='Shallow frontier question.')
+            # Build a depth-3 chain on lane 1: q2 (depth 0) -> q3 (depth 1) -> q4 (depth 2) -> q5 (depth 3).
+            parent = finish(1, propose='Chain depth 0.')
+            for depth in range(1, 4):
+                with db:
+                    db.execute('UPDATE questions SET claimed_by=?, worker=NULL WHERE origin=?', (parent, parent))
+                k = archive.reserve(db, 1, [], dict(prompt='p'), assignment={'origin': parent})
+                archive.finish(db, k, self.cfg, json.dumps(dict(
+                    claim=f'step {depth}', argument='arg', outcome='addressed', propose=f'Chain depth {depth}.',
+                )), {}, [])
+                parent = k
+
+            # Verify recorded branch depths and damping: shallow #1 (depth 0) must outrank newer #5 (depth 3).
+            depths = {q['origin']: q['branch_depth'] for q in swarm.board_status(db)}
+            self.assertEqual((depths[q_shallow], depths[parent]), (0, 3))
+            ranked = swarm.offers(db, 4)
+            self.assertEqual([r['origin'] for r in ranked], [q_shallow, parent])
+
+            # Deep preview triggers branch-depth check; attempt_count=4 triggers periodic alignment check.
+            deep_entry = ranked[1]
+            g4 = swarm.guide(ranked, None, preview=deep_entry, attempt_count=4)
+            self.assertIn('Branch-depth check (depth 3)', g4)
+            self.assertIn('Periodic objective-alignment check', g4)
+            g3 = swarm.guide(ranked, None, preview=ranked[0], attempt_count=3)
+            self.assertNotIn('Branch-depth check', g3)
+            self.assertNotIn('Periodic objective-alignment check', g3)

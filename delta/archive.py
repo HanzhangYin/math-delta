@@ -68,6 +68,7 @@ def ensure_records(db):
         for col in ('request', 'reply'):
             if col not in known:
                 db.execute(f'ALTER TABLE attempts ADD COLUMN {col} TEXT')
+        swarm.ensure_schema(db)
 
 
 def reserve(db, lane, shown, request=None, assignment=None, offered=None, preview=None):
@@ -136,7 +137,7 @@ def decode(text, shown, swarm_mode=False):
                 card['read_result'] = True
             if type(obj.get('take')) is int:
                 card['take'] = obj['take']
-            if obj.get('outcome') in ('addressed', 'partial'):
+            if obj.get('outcome') in ('addressed', 'partial', 'audited', 'refuted'):
                 card['outcome'] = obj['outcome']
         return card
     except (ValueError, RecursionError):
@@ -235,8 +236,8 @@ def select(db, mode, lane, every=1):
 
 
 def include_handoff(db, memory, question):
-    """Attach the originating and latest partial notes, plus one first-hand evidence note if cited."""
-    ids = {question['origin'], question['latest_result']} - {None}
+    """Attach the originating, audit-target, and latest partial notes, plus one first-hand evidence note if cited."""
+    ids = {question['origin'], question['latest_result'], question.get('audit_target')} - {None}
     visible = {note['id']: note for note in memory}
     for note in cards(db, ids - visible.keys()):
         visible[note['id']] = note
@@ -304,7 +305,7 @@ def excerpt(card):
             }
             view['checks'] = dict(view['checks'], agent=compact_agent)
     view['argument_excerpt'] = card['argument'][:2800]
-    for k in ('propose', 'take', 'claim_accepted', 'worked_on', 'outcome', 'read_result_reserved'):
+    for k in ('propose', 'take', 'claim_accepted', 'worked_on', 'outcome', 'audit_pending', 'read_result_reserved'):
         if k in card:
             view[k] = card[k]
     for k in ('query', 'certificate'):
