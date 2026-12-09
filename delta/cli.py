@@ -466,10 +466,10 @@ def main(argv=None):
                     print('Lifetime attempt budget:', cfg['calls'])
                 return 0
             turn_limit = None
-            if args.follow_up is not None and not args.goal_turn:
-                raise SystemExit('--follow-up requires --goal-turn.')
+            cfg = archive.config(db)
+            if args.follow_up is not None and cfg['mode'] != 'swarm':
+                raise SystemExit('--follow-up requires a swarm session.')
             if args.goal_turn:
-                cfg = archive.config(db)
                 pointer = SESSIONS.parent / 'pi' / 'active-goal'
                 if cfg['mode'] != 'swarm' or not pointer.is_file() or pointer.read_text() != args.session:
                     raise SystemExit('The selected goal changed. Use /goal to see the current objective.')
@@ -479,14 +479,14 @@ def main(argv=None):
                     raise SystemExit(f'Goal budget exhausted. Use /delta-extend {args.session} N, then send your follow-up.')
                 if cfg.get('max_model_calls') is not None and archive.session_model_calls(db) >= cfg['max_model_calls']:
                     raise SystemExit(f'Goal model-call budget exhausted. Use /delta-show {args.session} or extend --model-calls N.')
-                if args.follow_up is not None:
-                    with args.follow_up.open('rb') as f:
-                        raw = f.read(4097)
-                    if not raw.strip() or len(raw) > 4096:
-                        raise SystemExit('Follow-ups must contain 1..4096 bytes of nonempty UTF-8 text.')
-                    cfg.setdefault('goal_updates', []).append(raw.decode('utf-8'))
-                    with db:
-                        db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
+            if args.follow_up is not None:
+                with args.follow_up.open('rb') as f:
+                    raw = f.read(4097)
+                if not raw.strip() or len(raw) > 4096:
+                    raise SystemExit('Follow-ups must contain 1..4096 bytes of nonempty UTF-8 text.')
+                cfg.setdefault('goal_updates', []).append(raw.decode('utf-8'))
+                with db:
+                    db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
             if args.publish_history:
                 cfg = archive.config(db)
                 if not cfg.get('schubert_archive'):

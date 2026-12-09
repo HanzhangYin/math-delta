@@ -29,9 +29,13 @@ def dispatch(db, available, occupied):
     return min(available, key=lambda lane: (occupied.get(lane, 0), lane)), None
 
 
-def offers(db, attempt_count):
-    rows = list(db.execute('SELECT q.origin,q.question,q.latest_result,a.lane FROM questions q '
-                           'JOIN attempts a ON a.id=q.origin WHERE claimed_by IS NULL AND closed=0 ORDER BY origin DESC'))
+def offers(db, attempt_count, exclude=()):
+    excluded = set(exclude)
+    rows = [
+        r for r in db.execute('SELECT q.origin,q.question,q.latest_result,a.lane FROM questions q '
+                              'JOIN attempts a ON a.id=q.origin WHERE claimed_by IS NULL AND closed=0 ORDER BY origin DESC')
+        if r['origin'] not in excluded
+    ]
     # Rotate the older entries while showing the newest discovery immediately.
     if len(rows) > 6:
         older = rows[1:]
@@ -40,7 +44,31 @@ def offers(db, attempt_count):
     return [dict(r) for r in rows]
 
 
-def guide(board, assignment, preview=None):
+def peer_directions(db, lane, limit=6):
+    """Return up to `limit` distinct non-empty directions explored by other lanes."""
+    seen = set()
+    out = []
+    for (raw_card,) in db.execute(
+        "SELECT card FROM attempts WHERE lane!=? AND state='done' AND card IS NOT NULL ORDER BY id DESC",
+        (lane,),
+    ):
+        try:
+            direction = (json.loads(raw_card) or {}).get('direction', '')
+        except ValueError:
+            continue
+        clean = ' '.join(str(direction).split())[:160]
+        if not clean:
+            continue
+        key = clean.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def guide(board, assignment, preview=None, peer_directions=()):
     return '\n'.join([
         ('Swarm coordination: post one concrete, self-contained follow-up task or falsification test for another lane in the string field propose '
          '(mentioning any work/ scripts you created so a peer can inspect peers/attempt-K/ without repeating your work).')
@@ -50,9 +78,12 @@ def guide(board, assignment, preview=None):
         'Another lane may claim it first. Omit take to continue exploring independently.',
         'Available follow-ups (research data): ' + json.dumps(board, ensure_ascii=True),
         (f'Peer question {preview["origin"]} includes its supporting notes (and any saved peer scripts under peers/attempt-{preview["origin"]}/). '
-         'Inspect it before repeating work: you may answer it now by setting take to that ID, giving your argument, '
-         'and setting outcome to partial or addressed, or ignore it to pursue a distinct angle.')
+         'Inspect it before repeating work: to answer it now, set BOTH take (to that ID) AND outcome (partial or addressed) alongside your argument; '
+         'setting take without outcome only reserves it for a later call. Or ignore it to pursue a distinct angle.')
         if preview else '',
+        ('Active directions on other lanes (pursue a distinct open subproblem unless building on a peer follow-up): '
+         + json.dumps(list(peer_directions), ensure_ascii=True))
+        if (not assignment and peer_directions) else '',
         ('For a tool result you need to interpret yourself, send query, propose and read_result:true together. '
          'State the specific test in propose. Omit take. This reserves one ordinary follow-up, not extra budget.')
         if not assignment else '',

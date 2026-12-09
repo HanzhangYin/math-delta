@@ -1,4 +1,5 @@
 """Persistent, voluntary follow-up selection with competing research lanes."""
+import asyncio
 from contextlib import closing
 import json
 from pathlib import Path
@@ -109,3 +110,49 @@ class Swarm(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(swarm.board_status(db)[0]['state'], 'open')
             finish(reserve(0, []), take=1)
             self.assertFalse(archive.cards(db)[-1]['claim_accepted'])
+
+    async def test_soft_preview_lease_deduplicates_concurrent_lanes_and_shares_peer_directions(self):
+        cfg = dict(self.cfg, lanes=3, concurrency=2, calls=4)
+        with closing(archive.connect(self.path)) as db:
+            archive.create(db, cfg)
+            # Pre-seed attempt #1 on lane 0 with a direction and an open follow-up question #1.
+            k1 = archive.reserve(db, 0, [], dict(prompt='seed'))
+            archive.finish(db, k1, cfg, json.dumps(dict(
+                direction='Cubature degree bound',
+                claim='Seed result.',
+                argument='Checked.',
+                propose='Check m=6 cubic layout.',
+            )), {}, [])
+            # Pre-seed attempt #2 on lane 0 with a second open question #2.
+            k2 = archive.reserve(db, 0, [], dict(prompt='seed2'))
+            archive.finish(db, k2, cfg, json.dumps(dict(
+                direction='Cubature degree bound',
+                claim='Seed result 2.',
+                argument='Checked 2.',
+                propose='Check dual cone certificate.',
+            )), {}, [])
+
+            gate = asyncio.Event()
+            seen_prompts = []
+
+            async def reply(request):
+                idx = len(seen_prompts)
+                seen_prompts.append(request['prompt'])
+                if idx == 0:
+                    await gate.wait()
+                else:
+                    gate.set()
+                return dict(text=json.dumps(dict(claim=f'done-{idx}', argument='arg')), usage={})
+
+            self.assertEqual(await runtime.run(db, reply), '')
+
+        self.assertEqual(len(seen_prompts), 2)
+        # Lane 1 previews newest question #2; concurrent lane 2 gets #1 (not #2!) via soft preview lease.
+        self.assertIn('Peer question 2 includes its supporting notes', seen_prompts[0])
+        self.assertIn('Peer question 1 includes its supporting notes', seen_prompts[1])
+        self.assertNotIn('Peer question 2 includes its supporting notes', seen_prompts[1])
+        # Both fresh lanes get distinct trajectory hints and see lane 0's active direction.
+        self.assertIn('trajectory 1 of 3', seen_prompts[0])
+        self.assertIn('trajectory 2 of 3', seen_prompts[1])
+        self.assertIn('Cubature degree bound', seen_prompts[0])
+        self.assertIn('Cubature degree bound', seen_prompts[1])

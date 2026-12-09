@@ -266,6 +266,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
     max_model_calls = c.get('max_model_calls')
     completed_model_calls = archive.session_model_calls(db)
     reserved_steps = {}
+    in_flight_previews = {}
     until = time.monotonic() + c['wall_seconds']
     live = {}
     stop = ''
@@ -289,11 +290,13 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                 busy = {v[1] for v in live.values()}
                 available = set(range(c['lanes'])) - busy
                 board = assignment = preview = None
+                peer_dirs = []
                 if c['mode'] == 'swarm':
                     lane, assignment = swarm.dispatch(db, available, occupied)
-                    board = swarm.offers(db, used)
+                    board = swarm.offers(db, used, exclude=in_flight_previews.values())
                     if not assignment:
                         preview = next((q for q in board if q['lane'] != lane), None)
+                        peer_dirs = swarm.peer_directions(db, lane)
                 else:
                     lane = min(available, key=lambda i: (occupied.get(i, 0), i))
                 memory = archive.select(db, c['mode'], lane, c.get('exchange_every', 1))
@@ -337,7 +340,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                     step_reserve = 1
                 offered = None
                 if board is not None:
-                    request['prompt'] += '\n' + swarm.guide(board, assignment, preview)
+                    request['prompt'] += '\n' + swarm.guide(board, assignment, preview, peer_directions=peer_dirs)
                     offered = [entry['origin'] for entry in board]
                 key = archive.reserve(db, lane, shown, request, assignment, offered, preview)
                 if use_default_ask:
@@ -352,6 +355,8 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                 task = asyncio.create_task(coro)
                 live[task] = key, lane, shown
                 reserved_steps[task] = step_reserve
+                if preview is not None:
+                    in_flight_previews[task] = preview['origin']
                 used += 1
                 occupied[lane] = occupied.get(lane, 0) + 1
                 emit_progress({
@@ -369,6 +374,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
             for task in sorted(done, key=lambda t: live[t][0]):
                 key, lane, shown = live.pop(task)
                 reserved_steps.pop(task, None)
+                in_flight_previews.pop(task, None)
                 try:
                     value = task.result()
                     worker_result = None

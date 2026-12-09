@@ -360,6 +360,18 @@ def prompt(c, lane, memory, *, assignment=None):
     if c.get('goal_updates'):
         question += '\nRecent user directions for this same goal, oldest first: ' + pack(c['goal_updates'][-3:])
     agent_worker = c.get('worker') == 'agent'
+    lanes = c.get('lanes', 1)
+    lane_hint = ''
+    has_own_memory = any(m.get('lane') == lane for m in memory)
+    if lanes > 1 and not has_own_memory and not assignment:
+        if lane == 0:
+            lane_hint = f'Multi-lane start (trajectory 0 of {lanes}): pursue a primary direct attack or sharpest formalization/obstruction.'
+        elif lane == 1:
+            lane_hint = (f'Multi-lane start (trajectory 1 of {lanes}): pursue an independent angle distinct from trajectory 0 '
+                         '(a different open subproblem, dual structure, or targeted falsification/computation).')
+        else:
+            lane_hint = (f'Multi-lane start (trajectory {lane} of {lanes}): explore a distinct open subproblem or counterexample angle '
+                         f'not covered by trajectories 0..{lane - 1}.')
     return '\n'.join([
         'Investigate the mathematical question below. Seek a result that can be checked or extended.',
         'Choose your own approach. Give definitions and hypotheses. Try to break your strongest claim.',
@@ -388,5 +400,5 @@ def prompt(c, lane, memory, *, assignment=None):
          'Add "evidence":true for registered experiment pointers. Read recorded corrections before using an older claim. '
          'The result is saved with your note and shown with that note on later attempts.') if c.get('schubert_archive') else '',
         schubert_context(c, assignment) if c.get('schubert_archive') and c['lab'] is None else '',
-        question, guide,
+        question, guide, lane_hint,
         'Search trajectory: ' + str(lane) + '. Archived notes (possibly none):', pack([excerpt(m) for m in memory])])
