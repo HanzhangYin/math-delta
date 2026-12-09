@@ -165,6 +165,54 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(code, stop)
                 self.assertEqual(db.execute('SELECT count(*) FROM attempts').fetchone()[0], 1)
 
+    async def test_retry_transient_backs_off_recovers_and_still_halts_on_auth_or_cap(self):
+        self.init(worker='agent', worker_steps=4, calls=4, lanes=2, attempt_timeout=30, wall_seconds=30)
+        outcomes = iter([
+            runtime.StopRun('RATE_LIMIT (exit 1); see delta/bridge/README.md', code='RATE_LIMIT'),
+            {'text': json.dumps({'claim': 'recovered-1', 'argument': 'arg'}),
+             'usage': {'totalTokens': 20}, 'steps': 1, 'trace': [], 'artifacts': []},
+            runtime.StopRun('PROVIDER_FAILED (exit 1); see delta/bridge/README.md', code='PROVIDER_FAILED'),
+            {'text': json.dumps({'claim': 'recovered-2', 'argument': 'arg'}),
+             'usage': {'totalTokens': 25}, 'steps': 1, 'trace': [], 'artifacts': []},
+        ])
+        events = []
+
+        async def flaky(request):
+            item = next(outcomes)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        stop = await runtime.run(
+            self.db, flaky, on_progress=events.append, retry_transient=True,
+            backoff_schedule={'RATE_LIMIT': (0.01, 0.02), 'PROVIDER_FAILED': (0.01, 0.02)},
+        )
+        self.assertEqual(stop, '')
+        backoffs = [e for e in events if e['type'] == 'backoff']
+        self.assertEqual([(e['code'], e['consecutive']) for e in backoffs],
+                         [('RATE_LIMIT', 1), ('PROVIDER_FAILED', 1)])
+
+        # Repeated transient hits beyond schedule cap halt cleanly; AUTH_FAILED halts immediately.
+        for code, expected_attempts in (('RATE_LIMIT', 3), ('AUTH_FAILED', 1)):
+            with self.subTest(code=code):
+                db = sqlite3.connect(':memory:')
+                db.row_factory = sqlite3.Row
+                self.addCleanup(db.close)
+                archive.create(db, dict(problem='test', mode='exchange', lanes=2, concurrency=1,
+                                        model='test', effort='high', max_tokens=1000, timeout=20,
+                                        wall_seconds=30, calls=6, lab=None, worker='agent',
+                                        worker_steps=4, attempt_timeout=20))
+
+                async def always_fail(request, _code=code):
+                    raise runtime.StopRun(f'{_code} (exit 1); see delta/bridge/README.md', code=_code)
+
+                reason = await runtime.run(
+                    db, always_fail, retry_transient=True,
+                    backoff_schedule={'RATE_LIMIT': (0.01, 0.01), 'PROVIDER_FAILED': (0.01, 0.01)},
+                )
+                self.assertIn(code, reason)
+                self.assertEqual(db.execute('SELECT count(*) FROM attempts').fetchone()[0], expected_attempts)
+
 
 if __name__ == '__main__':
     unittest.main()

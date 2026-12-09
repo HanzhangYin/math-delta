@@ -1,5 +1,6 @@
 """A session board of follow-up questions posted and selected by research lanes."""
 import json
+import time
 
 DEEP_BRANCH_THRESHOLD = 3
 ALIGNMENT_INTERVAL = 4
@@ -14,7 +15,8 @@ CREATE TABLE questions(
     closed INTEGER NOT NULL DEFAULT 0,
     needs_audit INTEGER NOT NULL DEFAULT 0,
     audit_target INTEGER REFERENCES attempts(id),
-    branch_depth INTEGER NOT NULL DEFAULT 0
+    branch_depth INTEGER NOT NULL DEFAULT 0,
+    pruned_reason TEXT
 );
 CREATE UNIQUE INDEX one_assignment ON questions(worker);
 CREATE TRIGGER release_interrupted_work AFTER UPDATE OF state ON attempts
@@ -22,11 +24,21 @@ WHEN NEW.state IN ('failed', 'interrupted')
 BEGIN
     UPDATE questions SET claimed_by=NULL, worker=NULL WHERE worker=NEW.id;
 END;
+CREATE TABLE IF NOT EXISTS syntheses(
+    id INTEGER PRIMARY KEY,
+    at_attempt INTEGER NOT NULL,
+    created REAL NOT NULL,
+    summary TEXT NOT NULL,
+    priorities TEXT NOT NULL,
+    pruned TEXT NOT NULL,
+    steps INTEGER NOT NULL DEFAULT 1,
+    usage TEXT
+);
 '''
 
 
 def ensure_schema(db):
-    """Migrate pre-existing swarm question tables to include audit and depth columns."""
+    """Migrate pre-existing swarm tables to include audit, depth, pruning, and synthesis schema."""
     exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='questions'").fetchone()
     if not exists:
         return
@@ -35,10 +47,232 @@ def ensure_schema(db):
         ('needs_audit', 'INTEGER NOT NULL DEFAULT 0'),
         ('audit_target', 'INTEGER REFERENCES attempts(id)'),
         ('branch_depth', 'INTEGER NOT NULL DEFAULT 0'),
+        ('pruned_reason', 'TEXT'),
     )
     for col, spec in migrations:
         if col not in known:
             db.execute(f'ALTER TABLE questions ADD COLUMN {col} {spec}')
+    db.execute('''
+        CREATE TABLE IF NOT EXISTS syntheses(
+            id INTEGER PRIMARY KEY,
+            at_attempt INTEGER NOT NULL,
+            created REAL NOT NULL,
+            summary TEXT NOT NULL,
+            priorities TEXT NOT NULL,
+            pruned TEXT NOT NULL,
+            steps INTEGER NOT NULL DEFAULT 1,
+            usage TEXT
+        )
+    ''')
+
+
+def latest_synthesis(db):
+    """Return the most recent Frontier Synthesis row, or None (read-only safe)."""
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='syntheses'").fetchone()
+    if not exists:
+        return None
+    row = db.execute(
+        'SELECT id, at_attempt, created, summary, priorities, pruned, steps '
+        'FROM syntheses ORDER BY id DESC LIMIT 1'
+    ).fetchone()
+    if not row:
+        return None
+    return dict(
+        id=row['id'],
+        at_attempt=row['at_attempt'],
+        created=row['created'],
+        summary=row['summary'],
+        priorities=json.loads(row['priorities']) if row['priorities'] else [],
+        pruned=json.loads(row['pruned']) if row['pruned'] else [],
+        steps=row['steps'],
+    )
+
+
+def all_syntheses(db):
+    """Return all recorded Frontier Syntheses oldest-first (read-only safe)."""
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='syntheses'").fetchone()
+    if not exists:
+        return []
+    out = []
+    for row in db.execute('SELECT id, at_attempt, created, summary, priorities, pruned, steps, usage FROM syntheses ORDER BY id'):
+        out.append(dict(
+            id=row['id'],
+            at_attempt=row['at_attempt'],
+            created=row['created'],
+            summary=row['summary'],
+            priorities=json.loads(row['priorities']) if row['priorities'] else [],
+            pruned=json.loads(row['pruned']) if row['pruned'] else [],
+            steps=row['steps'],
+            usage=json.loads(row['usage']) if row['usage'] else None,
+        ))
+    return out
+
+
+def _extract_json_object(text):
+    clean = (text or '').strip()
+    if not clean:
+        return None
+    try:
+        obj = json.loads(clean)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        pass
+    dec = json.JSONDecoder()
+    for idx, ch in enumerate(clean):
+        if ch != '{':
+            continue
+        try:
+            obj, _ = dec.raw_decode(clean, idx)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def director_prompt(db, cfg):
+    """Build a compact read-only Director/Synthesizer prompt over the session ledger and open board."""
+    import session_ledger
+
+    ledger = session_ledger.search_db(db)
+    prev = latest_synthesis(db)
+    cols = {row[1] for row in db.execute('PRAGMA table_info(questions)')}
+    has_audit = 'needs_audit' in cols
+    if has_audit:
+        open_rows = [dict(r) for r in db.execute(
+            'SELECT q.origin, a.lane, q.branch_depth, q.question, q.latest_result '
+            'FROM questions q JOIN attempts a ON a.id=q.origin '
+            'WHERE q.closed=0 AND q.needs_audit=0 AND q.claimed_by IS NULL '
+            'ORDER BY q.origin DESC LIMIT 40'
+        )]
+    else:
+        open_rows = [dict(r, branch_depth=0) for r in db.execute(
+            'SELECT q.origin, a.lane, q.question, q.latest_result '
+            'FROM questions q JOIN attempts a ON a.id=q.origin '
+            'WHERE q.closed=0 AND q.claimed_by IS NULL '
+            'ORDER BY q.origin DESC LIMIT 40'
+        )]
+    compact_open = [
+        dict(origin=r['origin'], lane=r['lane'], depth=r['branch_depth'], question=r['question'][:240])
+        for r in open_rows
+    ]
+    objective_line = ''
+    if cfg.get('schubert_archive') and cfg.get('lab') is None:
+        from history import objective
+        goal = objective(cfg['schubert_archive'])
+        if 'markdown' in goal:
+            objective_line = f"Canonical Schubert objective ({goal['path']}):\n{goal['markdown']}"
+    lines = [
+        'You are the periodic Research Director / Synthesizer for an ongoing multi-lane mathematical swarm.',
+        'Your job is NOT to write a new proof or run heavy scripts. Instead, synthesize what has actually been established, '
+        'diagnose where lanes are stuck in incremental side-lemmas or known barriers, prune stale/low-leverage open board questions, '
+        'and set the 2-4 sharpest priorities aligned with the root objective.',
+        'You may use session_search (and schubert_history when attached) for 1-3 quick lookups if you need to inspect specific attempts; '
+        'do not write code or invent results.',
+        objective_line,
+        'Root problem:\n' + cfg['problem'],
+        ('Previous frontier synthesis:\n' + json.dumps(
+            {'at_attempt': prev['at_attempt'], 'summary': prev['summary'], 'priorities': prev['priorities']},
+            ensure_ascii=True,
+        )) if prev else 'Previous frontier synthesis: none yet.',
+        'Current session ledger overview:\n' + json.dumps(ledger, ensure_ascii=True),
+        f'Open unreserved non-audit board questions ({len(compact_open)} shown; newest first):\n'
+        + json.dumps(compact_open, ensure_ascii=True),
+        'Pruning policy: retire open questions that are duplicate, superseded by audited results, or incremental exponent/parameter '
+        'polishing inside a model-only/black-box barrier that no longer moves the root objective. Keep at least 2-4 sharp live questions open '
+        '(pending proof audits cannot be pruned).',
+        'Reply with ONLY one valid JSON object with fields:',
+        '- "summary": concise string (<=1800 chars) summarizing audited results, barrier/dead-end diagnoses, and current gap to the root objective.',
+        '- "priorities": array of 2..4 concrete, high-leverage next attacks (each <=280 chars) for lanes to pursue.',
+        '- "prune": array of {"origin": <int>, "reason": "<short reason>"} for open questions to close/retire.',
+        '- "keep_open": array of integer origin IDs that must remain open.',
+    ]
+    return '\n'.join(part for part in lines if part)
+
+
+def record_synthesis(db, at_attempt, raw_text, *, usage=None, steps=1):
+    """Parse and commit a Director synthesis and prune selected open non-audit questions."""
+    ensure_schema(db)
+    parsed = _extract_json_object(raw_text) or {}
+    summary = str(parsed.get('summary') or '').strip()[:2000]
+    if not summary:
+        summary = ' '.join((raw_text or '').split())[:600] or 'Periodic synthesis recorded.'
+    raw_priorities = parsed.get('priorities')
+    priorities = []
+    if isinstance(raw_priorities, list):
+        for item in raw_priorities:
+            s = ' '.join(str(item).split())[:300]
+            if s:
+                priorities.append(s)
+            if len(priorities) >= 5:
+                break
+    keep_open = set()
+    if isinstance(parsed.get('keep_open'), list):
+        for item in parsed['keep_open']:
+            if type(item) is int:
+                keep_open.add(item)
+
+    eligible = {
+        r[0] for r in db.execute(
+            'SELECT origin FROM questions WHERE closed=0 AND needs_audit=0 AND claimed_by IS NULL'
+        )
+    }
+    max_prune = max(0, len(eligible) - 2)
+    pruned = []
+    seen_prune = set()
+    raw_prune = parsed.get('prune')
+    if isinstance(raw_prune, list) and max_prune > 0:
+        for entry in raw_prune:
+            if len(pruned) >= max_prune:
+                break
+            if isinstance(entry, dict):
+                origin = entry.get('origin')
+                reason = ' '.join(str(entry.get('reason') or 'pruned by director synthesis').split())[:200]
+            elif type(entry) is int:
+                origin = entry
+                reason = 'pruned by director synthesis'
+            else:
+                continue
+            if type(origin) is not int or origin not in eligible or origin in keep_open or origin in seen_prune:
+                continue
+            seen_prune.add(origin)
+            pruned.append({'origin': origin, 'reason': reason or 'pruned by director synthesis'})
+
+    now = time.time()
+    step_count = steps if (type(steps) is int and steps >= 0) else 1
+    with db:
+        actually_pruned = []
+        for item in pruned:
+            rc = db.execute(
+                'UPDATE questions SET closed=1, pruned_reason=? '
+                'WHERE origin=? AND closed=0 AND needs_audit=0 AND claimed_by IS NULL',
+                (item['reason'], item['origin']),
+            ).rowcount
+            if rc == 1:
+                actually_pruned.append(item)
+        sid = db.execute(
+            'INSERT INTO syntheses(at_attempt, created, summary, priorities, pruned, steps, usage) '
+            'VALUES(?,?,?,?,?,?,?)',
+            (
+                int(at_attempt),
+                now,
+                summary,
+                json.dumps(priorities, ensure_ascii=True),
+                json.dumps(actually_pruned, ensure_ascii=True),
+                step_count,
+                json.dumps(usage, ensure_ascii=True) if usage is not None else None,
+            ),
+        ).lastrowid
+    return dict(
+        id=sid,
+        at_attempt=int(at_attempt),
+        created=now,
+        summary=summary,
+        priorities=priorities,
+        pruned=actually_pruned,
+        steps=step_count,
+    )
 
 
 def dispatch(db, available, occupied):
@@ -111,7 +345,7 @@ def peer_directions(db, lane, limit=6):
     return out
 
 
-def guide(board, assignment, preview=None, peer_directions=(), attempt_count=0):
+def guide(board, assignment, preview=None, peer_directions=(), attempt_count=0, synthesis=None):
     compact_board = [
         {k: entry[k] for k in ('origin', 'question', 'latest_result', 'lane', 'needs_audit', 'audit_target', 'branch_depth')
          if k in entry and (k not in ('needs_audit', 'audit_target', 'branch_depth') or entry[k])}
@@ -166,6 +400,19 @@ def guide(board, assignment, preview=None, peer_directions=(), attempt_count=0):
             )
     else:
         assignment_line = 'This call is free for independent research.'
+    synthesis_line = ''
+    if synthesis and synthesis.get('summary'):
+        prio_lines = '\n'.join(f'  {i + 1}. {p}' for i, p in enumerate(synthesis.get('priorities') or []))
+        pruned_n = len(synthesis.get('pruned') or [])
+        header = f"Frontier synthesis (updated at attempt #{synthesis['at_attempt']}"
+        if pruned_n:
+            header += f'; pruned {pruned_n} stale question(s)'
+        header += '):'
+        parts = [header, synthesis['summary']]
+        if prio_lines:
+            parts.append('Current top priorities:\n' + prio_lines)
+        parts.append('Prefer these priorities or genuinely new high-leverage attacks over incremental variants of pruned or barrier-trapped routes.')
+        synthesis_line = '\n'.join(parts)
     return '\n'.join([
         ('Swarm coordination: post one concrete, self-contained follow-up task or falsification test for another lane in the string field propose '
          '(mentioning any work/ scripts you created so a peer can inspect peers/attempt-K/ without repeating your work).')
@@ -178,6 +425,7 @@ def guide(board, assignment, preview=None, peer_directions=(), attempt_count=0):
         ('Active directions on other lanes (pursue a distinct open subproblem unless building on a peer follow-up): '
          + json.dumps(list(peer_directions), ensure_ascii=True))
         if (not assignment and peer_directions) else '',
+        synthesis_line,
         alignment_line,
         ('For a tool result you need to interpret yourself, send query, propose and read_result:true together. '
          'State the specific test in propose. Omit take. This reserves one ordinary follow-up, not extra budget.')
@@ -290,6 +538,15 @@ def record(db, key, card, request):
 
 def board_status(db):
     cols = {row[1] for row in db.execute('PRAGMA table_info(questions)')}
+    if 'pruned_reason' in cols:
+        return [dict(r) for r in db.execute("""
+            SELECT q.*, a.lane AS owner_lane,
+                   CASE WHEN closed AND pruned_reason IS NOT NULL THEN 'pruned'
+                        WHEN closed THEN 'addressed' WHEN worker IS NOT NULL THEN 'in_progress'
+                        WHEN claimed_by IS NOT NULL THEN 'claimed'
+                        WHEN needs_audit THEN 'audit_pending' ELSE 'open' END AS state
+            FROM questions q LEFT JOIN attempts a ON a.id=q.claimed_by ORDER BY origin
+        """)]
     if 'needs_audit' in cols:
         return [dict(r) for r in db.execute("""
             SELECT q.*, a.lane AS owner_lane,

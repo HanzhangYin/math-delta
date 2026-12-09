@@ -8,6 +8,7 @@ import { extname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CLI_PATH = fileURLToPath(new URL("./cli.py", import.meta.url));
+const SESSION_LEDGER_PATH = fileURLToPath(new URL("./session_ledger.py", import.meta.url));
 const TEXT_EXTENSIONS = new Set([".md", ".txt", ".py", ".json", ".tex", ".rst", ".csv"]);
 const ARTIFACT_EXTENSIONS = new Set([".py", ".txt", ".md", ".json", ".csv"]);
 const IGNORED_NAMES = new Set([".tmp", "__pycache__", ".git"]);
@@ -182,31 +183,67 @@ function defaultRunHistory(schubertArchive, words, evidence, timeoutMs, signal) 
 	});
 }
 
+function defaultRunSessionSearch(sessionDb, params, timeoutMs, signal) {
+	const args = ["-I", "-B", SESSION_LEDGER_PATH, sessionDb];
+	if (params.words) args.push(`--words=${params.words}`);
+	if (params.status) args.push(`--status=${params.status}`);
+	if (params.kind) args.push(`--kind=${params.kind}`);
+	if (Number.isSafeInteger(params.attempt)) args.push(`--attempt=${params.attempt}`);
+	if (Number.isSafeInteger(params.limit)) args.push(`--limit=${params.limit}`);
+	const env = {};
+	for (const key of ["PATH", "HOME", "LANG", "LC_ALL"]) {
+		if (process.env[key] !== undefined) env[key] = process.env[key];
+	}
+	return new Promise((resolve, reject) => {
+		const child = execFile(
+			"/usr/bin/python3",
+			args,
+			{ env, timeout: Math.min(10_000, Math.max(1, timeoutMs)), maxBuffer: 2 * 1024 * 1024 },
+			(error, stdout, stderr) => {
+				signal?.removeEventListener("abort", onAbort);
+				if (error) {
+					const detail = (stderr || stdout || error.message || "session search failed").trim();
+					reject(new Error(detail.slice(0, 500)));
+				} else {
+					resolve(stdout.trim());
+				}
+			},
+		);
+		const onAbort = () => child.kill("SIGKILL");
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 /** Create bounded Pi AgentTools for sandboxed research workers. */
 export function createWorkerTools({
 	workDir,
 	archiveDir = null,
 	peerDir = null,
 	schubertArchive = null,
+	sessionDb = null,
 	remainingMs = () => 20_000,
 	runPython,
 	runHistory,
+	runSessionSearch,
 	trace = [],
 }) {
 	const roots = { work: workDir, archive: archiveDir, peers: peerDir };
 	const historyRunner = runHistory ?? ((words, evidence, signal) =>
 		defaultRunHistory(schubertArchive, words, evidence, remainingMs(), signal));
+	const sessionSearchRunner = runSessionSearch ?? ((params, signal) =>
+		defaultRunSessionSearch(sessionDb, params, remainingMs(), signal));
 
 	const listFiles = {
 		name: "list_files",
 		label: "List files",
-		description: "List regular files and directories inside work, archive, or peers (sorted, up to 100 entries).",
+		description: "List regular files and directories inside work, archive, or peers (up to 100 entries; peers root is sorted newest attempt first and supports offset).",
 		parameters: Type.Object({
 			root: Type.Union([Type.Literal("work"), Type.Literal("archive"), Type.Literal("peers")]),
 			path: Type.Optional(Type.String({ description: "Optional relative subdirectory inside the root." })),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+			offset: Type.Optional(Type.Integer({ minimum: 0 })),
 		}),
-		async execute(_id, { root, path = "", limit = 100 }) {
+		async execute(_id, { root, path = "", limit = 100, offset = 0 }) {
 			const cleanSub = path.trim().replace(/^\/+/, "");
 			const joined = cleanSub ? `${root}/${cleanSub}` : root;
 			const target = resolveVirtualPath(joined, roots, { allowRoot: true });
@@ -221,13 +258,30 @@ export function createWorkerTools({
 				if (childStat.isDirectory()) items.push(`${entry.name}/`);
 				else if (childStat.isFile()) items.push(entry.name);
 			}
-			items.sort();
-			const capped = items.slice(0, limit);
+			if (root === "peers" && target.relPath === "") {
+				const attemptNum = (name) => {
+					const m = /^attempt-(\d+)\/$/.exec(name);
+					return m ? Number(m[1]) : null;
+				};
+				items.sort((a, b) => {
+					const na = attemptNum(a);
+					const nb = attemptNum(b);
+					if (na !== null && nb !== null) return nb - na;
+					if (na !== null) return -1;
+					if (nb !== null) return 1;
+					return a.localeCompare(b);
+				});
+			} else {
+				items.sort();
+			}
+			const capped = items.slice(offset, offset + limit);
 			return textResult({
 				root,
 				path: target.relPath || ".",
+				offset,
+				total: items.length,
 				entries: capped,
-				truncated: items.length > capped.length,
+				truncated: offset + capped.length < items.length,
 			});
 		},
 	};
@@ -427,7 +481,7 @@ export function createWorkerTools({
 				relPath,
 				archiveDir,
 				peerDir,
-				timeoutMs: Math.min(20_000, Math.max(1, remainingMs())),
+				timeoutMs: Math.min(30_000, Math.max(1, remainingMs())),
 				signal,
 			});
 			trace.push({
@@ -458,6 +512,54 @@ export function createWorkerTools({
 			async execute(_id, { words, evidence = false }, signal) {
 				const raw = await historyRunner(words, Boolean(evidence), signal);
 				trace.push({ op: "history", words, evidence: Boolean(evidence) });
+				return textResult(raw);
+			},
+		});
+	}
+
+	if (sessionDb || runSessionSearch) {
+		tools.push({
+			name: "session_search",
+			label: "Session ledger & search",
+			description:
+				"Read-only ledger and keyword search over completed attempts in this session (audited/refuted findings, open questions, artifacts). Omit filters for a compact ledger overview, pass words/status/kind to search, or pass attempt to inspect one completed note in detail.",
+			parameters: Type.Object({
+				words: Type.Optional(Type.String({ maxLength: 256 })),
+				status: Type.Optional(
+					Type.Union([
+						Type.Literal("all"),
+						Type.Literal("audited"),
+						Type.Literal("refuted"),
+						Type.Literal("unverified"),
+						Type.Literal("with_artifacts"),
+					]),
+				),
+				kind: Type.Optional(
+					Type.String({
+						maxLength: 40,
+						description:
+							"Optional card kind filter: conjecture, proof-candidate, construction, observation, obstruction, refutation-candidate, or literature-lead.",
+					}),
+				),
+				attempt: Type.Optional(Type.Integer({ minimum: 1 })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+			}),
+			async execute(_id, params = {}, signal) {
+				const query = {
+					words: typeof params.words === "string" ? params.words.trim() : "",
+					status: params.status ?? "all",
+					kind: typeof params.kind === "string" && params.kind.trim() ? params.kind.trim() : undefined,
+					attempt: Number.isSafeInteger(params.attempt) ? params.attempt : undefined,
+					limit: Number.isSafeInteger(params.limit) ? params.limit : 6,
+				};
+				const raw = await sessionSearchRunner(query, signal);
+				trace.push({
+					op: "session_search",
+					words: query.words,
+					status: query.status,
+					...(query.kind ? { kind: query.kind } : {}),
+					...(query.attempt !== undefined ? { attempt: query.attempt } : {}),
+				});
 				return textResult(raw);
 			},
 		});

@@ -15,6 +15,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archive
 import runtime
+import session_ledger
 import swarm
 
 SESSIONS = runtime.ROOT / '.delta' / 'sessions'
@@ -22,20 +23,21 @@ DEFAULTS = SESSIONS.parent / 'config' / 'defaults.json'
 # Only these fields can be defaulted. No paths, endpoints, commands, or credentials.
 TEMPLATE = dict(
     model='gpt-6.2-astra', effort='high', auth='pi-readonly', calls=4, concurrency=1,
-    timeout=150, wall_seconds=480, max_tokens=4096, exchange_every=1, worker_steps=8,
-    agent_timeout=600, agent_wall_seconds=1800, agent_max_tokens=16384,
+    timeout=150, wall_seconds=480, max_tokens=4096, exchange_every=1, worker_steps=16,
+    agent_timeout=900, agent_wall_seconds=1800, agent_max_tokens=16384, director_every=16,
 )
 DEFAULT_BOUNDS = dict(
     calls=(1, 512),
     concurrency=(1, 8),
     timeout=(5, 1800),
-    wall_seconds=(5, 14400),
+    wall_seconds=(5, 43200),
     max_tokens=(16, 32768),
     exchange_every=(1, 512),
-    worker_steps=(1, 24),
+    worker_steps=(1, 32),
     agent_timeout=(5, 7200),
-    agent_wall_seconds=(5, 14400),
+    agent_wall_seconds=(5, 43200),
     agent_max_tokens=(16, 32768),
+    director_every=(0, 128),
 )
 
 
@@ -94,6 +96,13 @@ def parser():
     history.add_argument('checkout', type=Path)
     history.add_argument('words')
     history.add_argument('--evidence', action='store_true')
+    search = sub.add_parser('search', help='search completed notes, verdicts, and artifacts in a local session (read-only)')
+    search.add_argument('session', type=name)
+    search.add_argument('words', nargs='?', default='', help='optional keyword query (omit for a compact ledger overview)')
+    search.add_argument('--status', choices=session_ledger.VALID_STATUSES, default='all')
+    search.add_argument('--kind', choices=archive.KINDS, default=None)
+    search.add_argument('--attempt', type=integer(1, 100000), default=None, help='inspect one completed attempt in detail')
+    search.add_argument('--limit', type=integer(1, 10), default=6)
     group = init.add_mutually_exclusive_group(required=True)
     group.add_argument('--problem', type=Path, help='UTF-8 text file, at most 24 KiB')
     group.add_argument('--lab', type=integer(0, 2**63-1), metavar='SEED', help='checkable research instance')
@@ -101,8 +110,10 @@ def parser():
                       help='choose how lanes collaborate (default: %(default)s). In swarm mode agents post and claim follow-up questions.')
     init.add_argument('--worker', choices=['text', 'agent'], default=None,
                       help='worker runtime (default: agent for non-lab swarm, text otherwise)')
-    init.add_argument('--worker-steps', type=integer(1, 24), default=None,
-                      help='maximum tool/model steps per attempt when using --worker agent')
+    init.add_argument('--worker-steps', type=integer(1, 32), default=None,
+                      help='maximum tool/model steps per attempt when using --worker agent (default: 16)')
+    init.add_argument('--director-every', type=integer(0, 128), default=None,
+                      help='run a periodic synthesizer/pruner pass every N completed attempts in agent swarm mode (default: 16; 0 disables)')
     init.add_argument('--model', default=None, help='exact Codex catalog ID without provider prefix')
     init.add_argument('--effort', default=None)
     init.add_argument('--auth', choices=['pi-readonly', 'private'], default=None,
@@ -114,7 +125,7 @@ def parser():
                       help='in exchange mode, import peers every Nth lane dispatch starting with its first')
     init.add_argument('--timeout', type=integer(5, 1800), default=None, help='seconds per model call (or per LLM step for --worker agent)')
     init.add_argument('--attempt-timeout', type=integer(5, 7200), default=None, help='seconds per multi-step --worker agent attempt')
-    init.add_argument('--wall-seconds', type=integer(5, 14400), default=None, help='seconds per run invocation')
+    init.add_argument('--wall-seconds', type=integer(5, 43200), default=None, help='seconds per run invocation (up to 12h)')
     init.add_argument('--max-tokens', type=integer(16, 32768), default=None, help='requested model output budget per request; see bridge limitations')
     init.add_argument('--max-model-calls', type=integer(1, 4096), default=None, help='optional lifetime cap on total model requests across all attempts')
     for cmd, helptext in [('run', 'start or resume within the existing budget'), ('show', 'inspect cards, finite checks, lineage and usage'), ('extend', 'explicitly add attempts to the session budget')]:
@@ -125,6 +136,8 @@ def parser():
             s.add_argument('--follow-up', type=Path, help='save a user direction for this goal turn')
             s.add_argument('--publish-history', action='store_true', help='enable ongoing publication for this connected session')
             s.add_argument('--progress', action='store_true', help='emit single-line JSON progress events on stderr')
+            s.add_argument('--retry-transient', action='store_true',
+                           help='back off on RATE_LIMIT and PROVIDER_FAILED instead of halting on the first hit (for unattended overnight runs)')
         if cmd == 'show':
             fmt = s.add_mutually_exclusive_group()
             fmt.add_argument('--overview', action='store_true', help='export a compact JSON overview for the terminal')
@@ -133,6 +146,12 @@ def parser():
             s.add_argument('extra_calls', type=integer(0, 512))
             s.add_argument('--model-calls', type=integer(1, 4096), default=None,
                            help='add model requests to the lifetime --max-model-calls cap')
+            s.add_argument('--lanes', type=integer(1, 16), default=None,
+                           help='increase the number of persistent reasoning trajectories (must be >= current lanes)')
+            s.add_argument('--concurrency', type=integer(1, 8), default=None,
+                           help='update maximum simultaneous model calls (must not exceed lanes)')
+            s.add_argument('--director-every', type=integer(0, 128), default=None,
+                           help='update periodic director synthesis cadence in agent swarm mode (0 disables)')
     return p
 
 
@@ -244,9 +263,18 @@ def summary(db):
             t = r['ended'] - attempts[0]['started']
             first = t if first is None else min(t, first)
             best = cert['score'] if best is None else max(best, cert['score'])
-    extra = {'questions': swarm.board_status(db)} if cfg['mode'] == 'swarm' else {}
+    extra = {}
+    if cfg['mode'] == 'swarm':
+        extra['questions'] = swarm.board_status(db)
+        syntheses = swarm.all_syntheses(db)
+        if syntheses:
+            extra['syntheses'] = syntheses
+            for syn in syntheses:
+                for k, v in (syn.get('usage') or {}).items():
+                    if type(v) in (float, int):
+                        usage[k] = usage.get(k, 0) + v
     return dict(**extra, config=cfg, attempts=attempts, measured_usage=usage,
-                model_calls=model_calls, max_model_calls=cfg.get('max_model_calls'),
+                model_calls=archive.session_model_calls(db), max_model_calls=cfg.get('max_model_calls'),
                 verified_instance_best=best, seconds_to_first_positive_certificate=first)
 
 
@@ -341,7 +369,9 @@ def main(argv=None):
         worker = args.worker or ('agent' if args.mode == 'swarm' and args.lab is None else 'text')
         if worker == 'text' and args.attempt_timeout is not None:
             raise SystemExit('--attempt-timeout requires --worker agent.')
-        cfg = {k: v for k, v in vars(args).items() if k not in ('cmd', 'problem', 'source', 'attempt_timeout', 'max_model_calls')}
+        if args.director_every is not None and args.director_every > 0 and (args.mode != 'swarm' or worker != 'agent'):
+            raise SystemExit('--director-every requires --mode swarm --worker agent.')
+        cfg = {k: v for k, v in vars(args).items() if k not in ('cmd', 'problem', 'source', 'attempt_timeout', 'max_model_calls', 'director_every')}
         cfg['worker'] = worker
         for k in ('model', 'effort', 'auth', 'calls', 'concurrency', 'exchange_every', 'worker_steps', 'timeout'):
             if getattr(args, k) is None:
@@ -355,6 +385,8 @@ def main(argv=None):
                 args.attempt_timeout if args.attempt_timeout is not None
                 else min(defaults['agent_timeout'], cfg['timeout'] * cfg['worker_steps'])
             )
+            if args.mode == 'swarm':
+                cfg['director_every'] = args.director_every if args.director_every is not None else defaults['director_every']
         else:
             cfg['max_tokens'] = args.max_tokens if args.max_tokens is not None else defaults['max_tokens']
             cfg['wall_seconds'] = args.wall_seconds if args.wall_seconds is not None else defaults['wall_seconds']
@@ -397,6 +429,16 @@ def main(argv=None):
         return 0
     if not path.is_file():
         raise SystemExit('Unknown session. Use init or list.')
+    if args.cmd == 'search':
+        try:
+            result = session_ledger.query_file(
+                path, words=args.words, status=args.status, kind=args.kind,
+                attempt=args.attempt, limit=args.limit,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+        return int('error' in result)
     with closing(archive.connect(path)) as db:
         if args.cmd == 'show':
             if args.overview:
@@ -409,12 +451,15 @@ def main(argv=None):
                                       text=card.get('claim') or row['error'] or '', argument=card.get('argument', '')[:1600],
                                       checks=list(json.loads(row['checks'] or '{}'))))
                 questions = swarm.board_status(db) if cfg['mode'] == 'swarm' else []
+                latest_syn = swarm.latest_synthesis(db) if cfg['mode'] == 'swarm' else None
                 total_tok = sum(
                     total_tokens(json.loads(row[0]))
                     for row in db.execute('SELECT usage FROM attempts WHERE usage IS NOT NULL')
                 )
+                if cfg['mode'] == 'swarm':
+                    total_tok += sum(total_tokens(s.get('usage')) for s in swarm.all_syntheses(db))
                 print(archive.pack(dict(session=args.session, mode=cfg['mode'], worker=cfg.get('worker', 'text'),
-                                        worker_steps=cfg.get('worker_steps', 8),
+                                        worker_steps=cfg.get('worker_steps', 16),
                                         model=cfg['model'], effort=cfg['effort'],
                                         calls=cfg['calls'], used=db.execute('SELECT count(*) FROM attempts').fetchone()[0],
                                         model_calls=archive.session_model_calls(db),
@@ -422,6 +467,7 @@ def main(argv=None):
                                         total_tokens=total_tok,
                                         sources=[s['name'] for s in cfg.get('sources', [])],
                                         schubert_archive=cfg.get('schubert_archive'),
+                                        latest_synthesis=latest_syn,
                                         problem=cfg['problem'], notes=notes, questions=questions[-8:])))
                 return 0
             data = summary(db)
@@ -446,8 +492,10 @@ def main(argv=None):
             return 0
         with lock(folder):
             if args.cmd == 'extend':
-                if args.extra_calls == 0 and args.model_calls is None:
-                    raise SystemExit('Specify at least one attempt or --model-calls N to extend.')
+                if (args.extra_calls == 0 and args.model_calls is None
+                        and args.lanes is None and args.concurrency is None
+                        and args.director_every is None):
+                    raise SystemExit('Specify at least one attempt or tuning flag (--model-calls, --lanes, --concurrency, --director-every).')
                 cfg = archive.config(db)
                 if args.model_calls is not None and cfg.get('max_model_calls') is None:
                     raise SystemExit('Session has no --max-model-calls cap to extend.')
@@ -455,15 +503,30 @@ def main(argv=None):
                     raise SystemExit('Lifetime ceiling is 512 attempts per session.')
                 if args.model_calls is not None and cfg['max_model_calls'] + args.model_calls > 4096:
                     raise SystemExit('Lifetime ceiling is 4096 model calls per session.')
+                new_lanes = args.lanes if args.lanes is not None else cfg['lanes']
+                new_conc = args.concurrency if args.concurrency is not None else cfg['concurrency']
+                if new_lanes < cfg['lanes']:
+                    raise SystemExit('Lanes can only be kept or increased on an existing session.')
+                if (cfg['mode'] == 'solo' and new_lanes != 1) or new_conc > new_lanes:
+                    raise SystemExit('Solo uses one lane. Concurrency must not exceed the number of lanes.')
+                if args.director_every is not None and args.director_every > 0 and (cfg['mode'] != 'swarm' or cfg.get('worker') != 'agent'):
+                    raise SystemExit('--director-every requires --mode swarm --worker agent.')
                 cfg['calls'] += args.extra_calls
                 if args.model_calls is not None:
                     cfg['max_model_calls'] += args.model_calls
+                cfg['lanes'] = new_lanes
+                cfg['concurrency'] = new_conc
+                if args.director_every is not None:
+                    cfg['director_every'] = args.director_every
                 with db:
                     db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
+                parts = [f"Lifetime attempt budget: {cfg['calls']}"]
                 if cfg.get('max_model_calls') is not None:
-                    print(f"Lifetime attempt budget: {cfg['calls']}, lifetime model-call budget: {cfg['max_model_calls']}")
-                else:
-                    print('Lifetime attempt budget:', cfg['calls'])
+                    parts.append(f"lifetime model-call budget: {cfg['max_model_calls']}")
+                parts.append(f"lanes: {cfg['lanes']}, concurrency: {cfg['concurrency']}")
+                if cfg['mode'] == 'swarm' and cfg.get('worker') == 'agent':
+                    parts.append(f"director_every: {cfg.get('director_every', 0)}")
+                print(', '.join(parts))
                 return 0
             turn_limit = None
             cfg = archive.config(db)
@@ -497,7 +560,8 @@ def main(argv=None):
                         db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
             print(f"Running {args.session} in {archive.config(db)['mode']} mode.", flush=True)
             on_progress = (lambda ev: print('delta-progress: ' + archive.pack(ev), file=sys.stderr, flush=True)) if args.progress else None
-            reason = asyncio.run(runtime.run(db, turn_limit=turn_limit, on_progress=on_progress))
+            reason = asyncio.run(runtime.run(db, turn_limit=turn_limit, on_progress=on_progress,
+                                             retry_transient=args.retry_transient))
             if reason:
                 print('Stopped:', reason, file=sys.stderr)
                 return 1

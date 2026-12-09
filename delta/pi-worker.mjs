@@ -3,6 +3,7 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import { createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
@@ -28,7 +29,7 @@ const REQUIRED_FIELDS = [
 	"schubertArchive",
 	"peerArtifactsDir",
 ];
-const OPTIONAL_FIELDS = new Set(["stepTimeoutMs", "progress"]);
+const OPTIONAL_FIELDS = new Set(["stepTimeoutMs", "progress", "sessionDb"]);
 
 function sanitizeText(value, maxLen) {
 	if (typeof value !== "string") return "";
@@ -50,6 +51,14 @@ function toolTarget(toolName, args) {
 			return sanitizeText(args?.root, 40);
 		case "schubert_history":
 			return sanitizeText(args?.words, 40);
+		case "session_search": {
+			if (Number.isSafeInteger(args?.attempt)) return `#${args.attempt}`;
+			const label =
+				(typeof args?.words === "string" && args.words.trim()) ||
+				(typeof args?.status === "string" && args.status) ||
+				"ledger";
+			return sanitizeText(label, 40);
+		}
 		default:
 			return "";
 	}
@@ -58,7 +67,7 @@ function toolTarget(toolName, args) {
 const SYSTEM_PROMPT = [
 	"You are a mathematical research worker inside an isolated workspace.",
 	"Available roots: work/ (read-write scratch directory), archive/ (read-only connected Schubert archive, when attached), and peers/ (read-only artifacts from earlier attempts, when present).",
-	"Use list_files, search_files, read_file, write_file, run_python (and schubert_history when available) to inspect material and run exact computations with Python, SymPy, and mpmath.",
+	"Use list_files, search_files, read_file, write_file, run_python (plus session_search for earlier session findings/refutations and schubert_history when available) to inspect material and run exact computations with Python, SymPy, and mpmath.",
 	"Only Python via run_python is directly runnable; do not probe for C/C++ compilers or write .c/.cpp files (only .py, .txt, .md, .json, .csv files in work/ are saved to peers/).",
 	"Do not re-read archive/ files whose exact definitions and hashes are already captured in displayed notes or peers/ scripts; inspect peers/ artifacts and run focused Python checks early.",
 	"Verify claims numerically/symbolically before asserting them, and distinguish computed outputs from conjectures.",
@@ -100,13 +109,20 @@ function validateRequest(request, allowedModels, hasCustomModel) {
 	if (Object.hasOwn(request, "progress") && typeof request.progress !== "boolean") {
 		throw new BridgeError("INVALID_FIELDS");
 	}
-	if (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 24) {
+	if (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 32) {
 		throw new BridgeError("INVALID_FIELDS");
 	}
 	if (schubertArchive !== null && (typeof schubertArchive !== "string" || !schubertArchive.trim())) {
 		throw new BridgeError("INVALID_FIELDS");
 	}
 	if (peerArtifactsDir !== null && (typeof peerArtifactsDir !== "string" || !peerArtifactsDir.trim())) {
+		throw new BridgeError("INVALID_FIELDS");
+	}
+	if (
+		Object.hasOwn(request, "sessionDb") &&
+		request.sessionDb !== null &&
+		(typeof request.sessionDb !== "string" || !request.sessionDb.trim())
+	) {
 		throw new BridgeError("INVALID_FIELDS");
 	}
 	return request;
@@ -134,6 +150,13 @@ function resolvePeerDir(peerArtifactsDir) {
 	const st = lstatSync(peerArtifactsDir);
 	if (st.isSymbolicLink() || !st.isDirectory()) return null;
 	return realpathSync(peerArtifactsDir);
+}
+
+function resolveSessionDb(sessionDb) {
+	if (!sessionDb || !existsSync(sessionDb)) return null;
+	const st = lstatSync(sessionDb);
+	if (st.isSymbolicLink() || !st.isFile()) return null;
+	return realpathSync(sessionDb);
 }
 
 function createAuthReader(authSource) {
@@ -189,12 +212,14 @@ export async function runWorker(rawRequest, deps = {}) {
 
 	const archiveDir = resolveArchiveDir(req.schubertArchive);
 	const peerDir = resolvePeerDir(req.peerArtifactsDir);
+	const sessionDbPath = resolveSessionDb(req.sessionDb);
 	const scratchRoot = mkdtempSync(join(tmpdir(), "delta-worker-"));
 	chmodSync(scratchRoot, 0o700);
 	const workDir = join(scratchRoot, "work");
 	mkdirSync(workDir, { mode: 0o700 });
 
 	const startedAt = Date.now();
+	const attemptCacheKey = randomUUID();
 	const remainingMs = () => Math.max(1, req.timeoutMs - (Date.now() - startedAt));
 	const stepTimeoutMs = req.stepTimeoutMs ?? req.timeoutMs;
 	const wrapUpReserveMs = deps.wrapUpReserveMs ?? Math.min(90_000, Math.floor(req.timeoutMs * 0.25));
@@ -245,7 +270,8 @@ export async function runWorker(rawRequest, deps = {}) {
 			reasoningEffort: req.effort === "off" ? "none" : req.effort,
 			transport: "sse",
 			toolChoice: toolsEnabled ? "auto" : "none",
-			cacheRetention: "none",
+			sessionId: attemptCacheKey,
+			cacheRetention: "short",
 			maxRetries: 0,
 			fetch: (url, init) => {
 				if (url !== ENDPOINT) {
@@ -268,9 +294,11 @@ export async function runWorker(rawRequest, deps = {}) {
 				archiveDir,
 				peerDir,
 				schubertArchive: req.schubertArchive,
+				sessionDb: sessionDbPath,
 				remainingMs,
 				runPython: deps.runPython ?? runPythonInSandbox,
 				runHistory: deps.runHistory,
+				runSessionSearch: deps.runSessionSearch,
 				trace,
 			})
 		: [];

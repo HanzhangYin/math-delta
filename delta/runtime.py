@@ -9,6 +9,7 @@ import time
 
 import archive
 import findings
+import session_ledger
 import swarm
 import sqlite3
 
@@ -16,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = ROOT / 'delta' / 'bridge' / 'main.mjs'
 ATTEMPT_FAILURE_CODES = frozenset({'TIMEOUT', 'INCOMPLETE'})
 MAX_CONSECUTIVE_ATTEMPT_FAILURES = 2
+TRANSIENT_BACKOFF_CODES = frozenset({'RATE_LIMIT', 'PROVIDER_FAILED'})
+MAX_CONSECUTIVE_TRANSIENT_FAILURES = 6
+DEFAULT_BACKOFF_SECONDS = {
+    'RATE_LIMIT': (60, 120, 240, 480, 900, 900),
+    'PROVIDER_FAILED': (15, 30, 60, 120, 240, 300),
+}
 
 
 def environment():
@@ -120,6 +127,8 @@ async def ask(request, auth, *, on_progress=None):
             'schubertArchive': request.get('schubertArchive'),
             'peerArtifactsDir': request.get('peerArtifactsDir'),
         }
+        if request.get('sessionDb') is not None:
+            payload['sessionDb'] = request['sessionDb']
         if stream_progress:
             payload['progress'] = True
         max_output = 1_000_000
@@ -236,10 +245,12 @@ def _save_artifacts(session_dir, key, artifacts):
     return saved
 
 
-async def run(db, call=None, *, turn_limit=None, on_progress=None):
+async def run(db, call=None, *, turn_limit=None, on_progress=None,
+              retry_transient=False, backoff_schedule=None):
     c = archive.config(db)
     use_default_ask = call is None
     auth = c.get('auth', 'pi-readonly')
+    schedule = backoff_schedule if backoff_schedule is not None else DEFAULT_BACKOFF_SECONDS
 
     def emit_progress(event):
         if on_progress is None:
@@ -271,16 +282,129 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
     live = {}
     stop = ''
     consecutive_attempt_failures = 0
+    consecutive_transient_failures = 0
+    backoff_until = 0.0
     completed_in_run = 0
     last_attempt_error = None
     is_agent = c.get('worker') == 'agent'
+    director_every = c.get('director_every', 0) if (c['mode'] == 'swarm' and is_agent) else 0
+    if type(director_every) is not int or director_every < 0:
+        director_every = 0
+    latest_syn = swarm.latest_synthesis(db) if c['mode'] == 'swarm' else None
+    last_director_done = latest_syn['at_attempt'] if latest_syn else 0
+    done_count = db.execute("SELECT count(*) FROM attempts WHERE state='done'").fetchone()[0]
     try:
         while live or (used < ceiling and not stop):
-            remaining = until - time.monotonic()
+            now = time.monotonic()
+            remaining = until - now
             if remaining <= 0:
                 stop = 'invocation wall limit'
                 break
-            while not stop and used < ceiling and len(live) < c['concurrency']:
+            if not live and backoff_until > now:
+                if max_model_calls is not None and completed_model_calls >= max_model_calls:
+                    break
+                wait_sec = backoff_until - now
+                if wait_sec >= remaining:
+                    stop = 'invocation wall limit'
+                    break
+                await asyncio.sleep(wait_sec)
+                continue
+            avail_all = (max_model_calls - completed_model_calls) if max_model_calls is not None else None
+            director_due = (
+                director_every > 0
+                and not stop
+                and used < ceiling
+                and done_count >= director_every
+                and (done_count - last_director_done) >= director_every
+                and (avail_all is None or avail_all >= 3)
+            )
+            if director_due and not live and time.monotonic() >= backoff_until:
+                dir_steps = min(4, avail_all) if avail_all is not None else 4
+                attempt_timeout = c.get('attempt_timeout', c['timeout'])
+                eff_attempt = min(attempt_timeout, remaining)
+                eff_step = min(c['timeout'], eff_attempt)
+                artifacts_root = session_dir / 'artifacts' if session_dir else None
+                session_db_path = session_dir / 'archive.sqlite' if session_dir else None
+                dir_req = dict(
+                    model=c['model'],
+                    effort=c['effort'],
+                    prompt=swarm.director_prompt(db, c),
+                    maxTokens=c['max_tokens'],
+                    timeoutMs=max(1, int(1000 * eff_attempt)),
+                    stepTimeoutMs=max(1, int(1000 * eff_step)),
+                    worker='agent',
+                    maxSteps=dir_steps,
+                    schubertArchive=c.get('schubert_archive'),
+                    peerArtifactsDir=str(artifacts_root) if artifacts_root and artifacts_root.is_dir() else None,
+                    sessionDb=str(session_db_path) if session_db_path and session_db_path.is_file() else None,
+                    role='director',
+                )
+                emit_progress({
+                    'type': 'director_start',
+                    'atAttempt': done_count,
+                    'maxSteps': dir_steps,
+                })
+                try:
+                    if use_default_ask:
+                        if on_progress is None:
+                            dir_value = await ask(dir_req, auth)
+                        else:
+                            dir_value = await ask(dir_req, auth, on_progress=lambda ev: emit_progress(dict(ev, role='director')))
+                    else:
+                        dir_value = await call(dir_req)
+                    raw_steps = dir_value.get('steps')
+                    used_steps = raw_steps if (type(raw_steps) is int and raw_steps >= 0) else 1
+                    latest_syn = swarm.record_synthesis(
+                        db, done_count, dir_value['text'], usage=dir_value.get('usage'), steps=used_steps,
+                    )
+                    completed_model_calls += used_steps
+                    last_director_done = done_count
+                    consecutive_transient_failures = 0
+                    backoff_until = 0.0
+                    emit_progress({
+                        'type': 'director_done',
+                        'atAttempt': done_count,
+                        'steps': used_steps,
+                        'pruned': len(latest_syn['pruned']),
+                        'modelCalls': completed_model_calls,
+                        'maxModelCalls': max_model_calls,
+                    })
+                except (StopRun, OSError) as exc:
+                    msg = str(exc) if isinstance(exc, StopRun) else 'local process failure'
+                    code = exc.code if isinstance(exc, StopRun) else None
+                    fail_steps = exc.steps if isinstance(exc, StopRun) else None
+                    completed_model_calls += fail_steps if (type(fail_steps) is int and fail_steps >= 0) else 1
+                    emit_progress({
+                        'type': 'director_failed',
+                        'atAttempt': done_count,
+                        'code': code or 'ERROR',
+                        'modelCalls': completed_model_calls,
+                        'maxModelCalls': max_model_calls,
+                    })
+                    if code in ATTEMPT_FAILURE_CODES:
+                        last_director_done = done_count
+                    elif retry_transient and code in TRANSIENT_BACKOFF_CODES:
+                        consecutive_transient_failures += 1
+                        delays = schedule.get(code, (60,))
+                        if consecutive_transient_failures > min(MAX_CONSECUTIVE_TRANSIENT_FAILURES, len(delays)):
+                            stop = f'{msg} ({consecutive_transient_failures} consecutive transient failures)'
+                        else:
+                            delay = float(delays[consecutive_transient_failures - 1])
+                            if time.monotonic() + delay >= until:
+                                stop = f'{msg} (backoff exceeds wall limit)'
+                            else:
+                                backoff_until = max(backoff_until, time.monotonic() + delay)
+                                emit_progress({
+                                    'type': 'backoff',
+                                    'code': code,
+                                    'seconds': delay,
+                                    'consecutive': consecutive_transient_failures,
+                                })
+                    else:
+                        stop = msg
+                continue
+            can_dispatch = (time.monotonic() >= backoff_until) and not director_due
+            while can_dispatch and not stop and used < ceiling and len(live) < c['concurrency']:
                 avail_model_calls = (
                     max_model_calls - completed_model_calls - sum(reserved_steps.values())
                     if max_model_calls is not None else None
@@ -315,9 +439,10 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                     attempt_timeout = c.get('attempt_timeout', c['timeout'])
                     eff_attempt = min(attempt_timeout, remaining)
                     eff_step = min(c['timeout'], eff_attempt)
-                    worker_steps = c.get('worker_steps', 8)
+                    worker_steps = c.get('worker_steps', 16)
                     step_cap = min(worker_steps, avail_model_calls) if avail_model_calls is not None else worker_steps
                     artifacts_root = session_dir / 'artifacts' if session_dir else None
+                    session_db_path = session_dir / 'archive.sqlite' if session_dir else None
                     request = dict(
                         model=c['model'],
                         effort=c['effort'],
@@ -329,6 +454,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                         maxSteps=step_cap,
                         schubertArchive=c.get('schubert_archive'),
                         peerArtifactsDir=str(artifacts_root) if artifacts_root and artifacts_root.is_dir() else None,
+                        sessionDb=str(session_db_path) if session_db_path and session_db_path.is_file() else None,
                     )
                     step_reserve = step_cap
                 else:
@@ -344,8 +470,19 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                 if board is not None:
                     request['prompt'] += '\n' + swarm.guide(
                         board, assignment, preview, peer_directions=peer_dirs, attempt_count=used,
+                        synthesis=latest_syn,
                     )
                     offered = [entry['origin'] for entry in board]
+                if is_agent:
+                    ledger = session_ledger.ledger_summary(db)
+                    if ledger['total_done'] > 4:
+                        request['prompt'] += (
+                            f"\nSession ledger: {ledger['total_done']} completed attempts "
+                            f"({ledger['audited']} audited, {ledger['refuted']} refuted, "
+                            f"{ledger['audit_pending']} audit_pending, {ledger['open_questions']} open, "
+                            f"{ledger['with_artifacts']} with artifacts). "
+                            "Use session_search to inspect earlier findings, refutations, or attempt artifacts before repeating prior work."
+                        )
                 key = archive.reserve(db, lane, shown, request, assignment, offered, preview)
                 if use_default_ask:
                     if on_progress is None:
@@ -373,8 +510,13 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                     'worker': c.get('worker', 'text'),
                 })
             if not live:
+                if backoff_until > time.monotonic() and used < ceiling and not stop:
+                    continue
                 break
-            done, _ = await asyncio.wait(live, timeout=max(0, until-time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
+            wait_timeout = max(0, until - time.monotonic())
+            if backoff_until > time.monotonic() and len(live) < c['concurrency']:
+                wait_timeout = min(wait_timeout, max(0, backoff_until - time.monotonic()))
+            done, _ = await asyncio.wait(live, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
             for task in sorted(done, key=lambda t: live[t][0]):
                 key, lane, shown = live.pop(task)
                 reserved_steps.pop(task, None)
@@ -390,7 +532,10 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                     attempt_steps = raw_steps if (type(raw_steps) is int and raw_steps >= 0) else 1
                     completed_model_calls += attempt_steps
                     completed_in_run += 1
+                    done_count += 1
                     consecutive_attempt_failures = 0
+                    consecutive_transient_failures = 0
+                    backoff_until = 0.0
                     emit_progress({
                         'type': 'attempt_done',
                         'attempt': key,
@@ -431,6 +576,24 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None):
                         last_attempt_error = msg
                         if consecutive_attempt_failures >= MAX_CONSECUTIVE_ATTEMPT_FAILURES:
                             stop = f'{msg} ({consecutive_attempt_failures} consecutive attempt failures)'
+                    elif retry_transient and code in TRANSIENT_BACKOFF_CODES:
+                        consecutive_transient_failures += 1
+                        last_attempt_error = msg
+                        delays = schedule.get(code, (60,))
+                        if consecutive_transient_failures > min(MAX_CONSECUTIVE_TRANSIENT_FAILURES, len(delays)):
+                            stop = f'{msg} ({consecutive_transient_failures} consecutive transient failures)'
+                        else:
+                            delay = float(delays[consecutive_transient_failures - 1])
+                            if time.monotonic() + delay >= until:
+                                stop = f'{msg} (backoff exceeds wall limit)'
+                            else:
+                                backoff_until = max(backoff_until, time.monotonic() + delay)
+                                emit_progress({
+                                    'type': 'backoff',
+                                    'code': code,
+                                    'seconds': delay,
+                                    'consecutive': consecutive_transient_failures,
+                                })
                     else:
                         stop = msg
             # Stop dispatch on systemic/provider failures or repeated consecutive attempt failures.

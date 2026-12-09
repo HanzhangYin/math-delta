@@ -105,11 +105,15 @@ def attempt_model_calls(checks, state):
 
 
 def session_model_calls(db):
-    """Return cumulative model requests consumed across all recorded attempts."""
+    """Return cumulative model requests consumed across all recorded attempts and syntheses."""
     total = 0
     for row in db.execute('SELECT state, checks FROM attempts'):
         checks = json.loads(row['checks']) if row['checks'] else None
         total += attempt_model_calls(checks, row['state'])
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='syntheses'").fetchone():
+        row = db.execute('SELECT COALESCE(SUM(steps), 0) FROM syntheses').fetchone()
+        if row and type(row[0]) is int:
+            total += row[0]
     return total
 
 
@@ -390,7 +394,8 @@ def prompt(c, lane, memory, *, assignment=None):
         'Optional exact experiment: set query to {"op":"recurrence","terms":[1,1,2,3,5,8],"holdout":2}.',
         'The checker fits rational coefficients on the prefix. It tests reserved terms and archives the result.',
         ('You have sandboxed coding tools in work/, read-only peers/ (prior attempt artifacts) and archive/ '
-         '(connected Schubert checkout, if attached), plus offline Python with SymPy and mpmath via run_python. '
+         '(connected Schubert checkout, if attached), offline Python with SymPy and mpmath via run_python, '
+         'and session_search (read-only ledger/search over earlier attempts in this session). '
          'Reuse displayed notes and peers/ scripts rather than re-reading the same archive/ files; use Python only (no C/C++ builds). '
          'Test claims and counterexamples with exact code, then reply with JSON only as your final message.'
          if agent_worker else 'There is no shell or browser. Reply with JSON only.'),

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
@@ -310,8 +312,33 @@ test("pi-worker maps missing auth, HTTP 401/429, and unavailable sandbox fail-cl
 	assert.equal(bodies.length, 2);
 	assert.equal(bodies[0].tool_choice, "auto");
 	assert.equal(bodies[1].tool_choice, "none");
+	assert.equal(typeof bodies[0].prompt_cache_key, "string");
+	assert.ok(bodies[0].prompt_cache_key.length > 0);
+	assert.equal(bodies[1].prompt_cache_key, bodies[0].prompt_cache_key);
 	assert.equal(wrapped.steps, 2);
 	assert.equal(JSON.parse(wrapped.text).claim, "SSE wrap-up ok.");
+
+	// A separate worker attempt gets a distinct prompt_cache_key.
+	const secondBodies = [];
+	await runWorker(baseRequest(checkout, peers, { maxSteps: 1 }), {
+		checkSandbox: () => {},
+		authReader: fakeAuth,
+		fetch: async (_url, init) => {
+			const headers = new Headers(init.headers);
+			const raw = headers.get("content-encoding") === "zstd" ? zstdDecompressSync(init.body) : init.body;
+			secondBodies.push(JSON.parse(raw));
+			const text = JSON.stringify({ claim: "Second key ok.", argument: "Done.", next: "None.", used: [] });
+			const item = { type: "message", id: "msg_3", role: "assistant", status: "completed", content: [{ type: "output_text", text }] };
+			return sse([
+				{ type: "response.output_item.added", item: { ...item, status: "in_progress", content: [] } },
+				{ type: "response.output_item.done", item },
+				{ type: "response.completed", response: { status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+			]);
+		},
+	});
+	assert.equal(secondBodies.length, 1);
+	assert.equal(typeof secondBodies[0].prompt_cache_key, "string");
+	assert.notEqual(secondBodies[0].prompt_cache_key, bodies[0].prompt_cache_key);
 });
 
 test("pi-worker enforces per-step stepTimeoutMs and attaches partial usage and steps on TIMEOUT", async (t) => {
@@ -453,4 +480,155 @@ test("pi-worker emits sanitized progress events and rejects invalid optional fie
 		runWorker({ ...baseRequest(checkout, peers), progress: "yes" }, { streamFn }),
 		{ code: "INVALID_FIELDS" },
 	);
+	await assert.rejects(
+		runWorker({ ...baseRequest(checkout, peers), sessionDb: "" }, { streamFn }),
+		{ code: "INVALID_FIELDS" },
+	);
+	await assert.rejects(
+		runWorker({ ...baseRequest(checkout, peers), sessionDb: 42 }, { streamFn }),
+		{ code: "INVALID_FIELDS" },
+	);
+	await assert.rejects(
+		runWorker({ ...baseRequest(checkout, peers), maxSteps: 33 }, { streamFn }),
+		{ code: "INVALID_FIELDS" },
+	);
+	const ok32 = await runWorker(baseRequest(checkout, peers, { maxSteps: 32 }), {
+		streamFn: (model) => assistantStream(model, [{ type: "text", text: '{"claim":"ok32"}' }], "stop"),
+	});
+	assert.equal(ok32.steps, 1);
+});
+
+test("pi-worker exposes read-only session_search against real SQLite archive and reports progress", async (t) => {
+	const { root, checkout, peers } = makeArchiveFixture(t);
+	const dbPath = join(root, "archive.sqlite");
+	const deltaDir = fileURLToPath(new URL("..", import.meta.url));
+	execFileSync(
+		"/usr/bin/python3",
+		[
+			"-I",
+			"-B",
+			"-c",
+			[
+				"import json, sys",
+				`sys.path.insert(0, ${JSON.stringify(deltaDir)})`,
+				"import archive",
+				`db = archive.connect(${JSON.stringify(dbPath)})`,
+				"cfg = {'problem':'p','mode':'swarm','worker':'agent','worker_steps':4,'lanes':2,'concurrency':1,'calls':4,'timeout':30,'wall_seconds':60,'max_tokens':1024,'model':'gpt-6.2-astra','effort':'high','lab':None}",
+				"archive.create(db, cfg)",
+				"k = archive.reserve(db, 0, [], {'prompt':'SECRET_PROMPT'}, None, None, None)",
+				"archive.finish(db, k, cfg, json.dumps({'direction':'cubic','kind':'observation','claim':'Verified cubic7 rule','argument':'Exact SymPy check passed','next':'degree 9'}), {'totalTokens':12}, [], worker_result={'steps':1,'trace':[],'artifacts':[{'path':'peers/attempt-1/cubic7.py','sha256':'a'*64,'bytes':40}]})",
+				"db.close()",
+			].join("\n"),
+		],
+		{ encoding: "utf8" },
+	);
+
+	const events = [];
+	const toolOutputs = [];
+	let turn = 0;
+	const streamFn = (model, llmContext) => {
+		turn += 1;
+		if (turn === 1) {
+			const declared = getCurrentTools(llmContext.messages).map((tool) => tool.name);
+			assert.ok(declared.includes("session_search"));
+			return assistantStream(
+				model,
+				[{ type: "toolCall", id: "tc-1", name: "session_search", arguments: {} }],
+				"toolUse",
+			);
+		}
+		if (turn === 2) {
+			toolOutputs.push(JSON.parse(llmContext.messages.at(-1).content[0].text));
+			return assistantStream(
+				model,
+				[{ type: "toolCall", id: "tc-2", name: "session_search", arguments: { words: "cubic7", status: "with_artifacts" } }],
+				"toolUse",
+			);
+		}
+		if (turn === 3) {
+			toolOutputs.push(JSON.parse(llmContext.messages.at(-1).content[0].text));
+			return assistantStream(
+				model,
+				[{ type: "toolCall", id: "tc-3", name: "session_search", arguments: { attempt: 1 } }],
+				"toolUse",
+			);
+		}
+		toolOutputs.push(JSON.parse(llmContext.messages.at(-1).content[0].text));
+		return assistantStream(
+			model,
+			[{ type: "text", text: JSON.stringify({ claim: "Inspected ledger.", argument: "Checked #1.", next: "None.", used: [1] }) }],
+			"stop",
+		);
+	};
+
+	const result = await runWorker(
+		baseRequest(checkout, peers, { maxSteps: 6, sessionDb: dbPath }),
+		{ streamFn, onProgress: (ev) => events.push(ev) },
+	);
+	assert.equal(result.steps, 4);
+	assert.equal(toolOutputs[0].mode, "ledger");
+	assert.equal(toolOutputs[0].status_counts.total_done, 1);
+	assert.equal(toolOutputs[1].mode, "search");
+	assert.equal(toolOutputs[1].results[0].id, 1);
+	assert.equal(toolOutputs[2].mode, "attempt");
+	assert.equal(toolOutputs[2].attempt.artifacts[0], "peers/attempt-1/cubic7.py");
+	assert.doesNotMatch(JSON.stringify(toolOutputs), /SECRET_PROMPT/);
+	assert.equal(result.trace.length, 3);
+	assert.deepEqual(
+		result.trace.map((x) => x.op),
+		["session_search", "session_search", "session_search"],
+	);
+	const toolEvents = events.filter((e) => e.type === "tool").map((e) => [e.tool, e.target]);
+	assert.deepEqual(toolEvents, [
+		["session_search", "ledger"],
+		["session_search", "cubic7"],
+		["session_search", "#1"],
+	]);
+});
+
+test("list_files on peers root sorts attempt-N newest-first and supports offset pagination", async (t) => {
+	const { checkout, peers } = makeArchiveFixture(t);
+	for (let i = 2; i <= 105; i += 1) {
+		mkdirSync(join(peers, `attempt-${i}`), { recursive: true });
+	}
+	writeFileSync(join(peers, "notes.txt"), "extra\n");
+
+	const pages = [];
+	let turn = 0;
+	const streamFn = (model, llmContext) => {
+		turn += 1;
+		if (turn === 1) {
+			return assistantStream(
+				model,
+				[{ type: "toolCall", id: "tc-1", name: "list_files", arguments: { root: "peers", limit: 3 } }],
+				"toolUse",
+			);
+		}
+		if (turn === 2) {
+			pages.push(JSON.parse(llmContext.messages.at(-1).content[0].text));
+			return assistantStream(
+				model,
+				[{ type: "toolCall", id: "tc-2", name: "list_files", arguments: { root: "peers", limit: 3, offset: 103 } }],
+				"toolUse",
+			);
+		}
+		pages.push(JSON.parse(llmContext.messages.at(-1).content[0].text));
+		return assistantStream(
+			model,
+			[{ type: "text", text: JSON.stringify({ claim: "Listed peers.", argument: "Newest first.", next: "Done.", used: [] }) }],
+			"stop",
+		);
+	};
+
+	await runWorker(baseRequest(checkout, peers, { maxSteps: 5 }), { streamFn });
+	assert.equal(pages.length, 2);
+	assert.deepEqual(pages[0].entries, ["attempt-105/", "attempt-104/", "attempt-103/"]);
+	assert.equal(pages[0].offset, 0);
+	assert.equal(pages[0].total, 106);
+	assert.equal(pages[0].truncated, true);
+
+	assert.deepEqual(pages[1].entries, ["attempt-2/", "attempt-1/", "notes.txt"]);
+	assert.equal(pages[1].offset, 103);
+	assert.equal(pages[1].total, 106);
+	assert.equal(pages[1].truncated, false);
 });
