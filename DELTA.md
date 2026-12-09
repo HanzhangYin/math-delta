@@ -10,7 +10,7 @@ Launch `./delta-math` and open `/settings`. Press Enter on **Research mode** to 
 
 For example, enter **Find a recurrence for these counts**, then **Check the boundary case at n = 0**. In Goal swarm, both turns share the original objective, saved research notes and budget. The workers see the three most recent user directions. The default budget is four calls across two lanes. Once exhausted, use `/delta-extend NAME N` before sending another direction.
 
-`/goal` shows the checkout’s selected objective and notebook name. `/goal OBJECTIVE` starts a goal directly when none is selected. Switching to Chat pauses goal input. `/goal clear` detaches the objective and keeps the notebook. `/swarm QUESTION` runs a separate investigation in any mode. Use `/delta-stop` to interrupt an active run.
+`/goal` shows the checkout’s selected objective and notebook name. `/goal OBJECTIVE` starts a goal directly when none is selected. Switching to Chat pauses goal input. `/goal clear` detaches the objective and keeps the notebook. `/swarm QUESTION` runs a separate investigation in any mode. `/delta-archive PATH` attaches a Schubert archive to new swarm and goal notebooks started from Pi, and `/delta-archive clear` detaches it. Use `/delta-stop` to interrupt an active run.
 
 ### Other notebook controls
 
@@ -19,7 +19,7 @@ Chat turns use the subscription separately from the research budget. Pi’s chat
 - `/problems` browses notebooks locally, including when authentication is unavailable. `/delta-show NAME` displays recent notes and the swarm’s follow-up questions.
 - `/delta-new NAME` opens Pi’s mode picker, question editor and call-budget prompt. Saving the notebook makes zero model calls.
 - `/delta-run NAME` starts or resumes research within that notebook’s budget. Use `/delta-stop` to interrupt it or `/delta-extend NAME N` to add calls.
-- Pi’s `/new` and `/resume` manage chats. Delta notebooks retain their separate SQLite history. `./delta-math notebook` opens the earlier notebook-only editor and `./delta-math plain` opens the line-based menu.
+- Pi’s `/new` and `/resume` manage chats. Delta notebooks retain their separate SQLite history, and `./delta-math plain` opens the line-based menu.
 
 For scripted use, run the subcommands directly:
 
@@ -55,9 +55,9 @@ npm run build:offline
 ./delta-math models
 ```
 
-This builds the cloned CLI and provider. If a local `delta/bridge/node_modules/` exists, Node uses its lockfile-pinned Pi AI package instead of the built workspace provider. Both used version 1.7.0 here. The [private-login-only bridge](delta/bridge/README.md) also works without a full workspace build. That shortcut does **not** build the cloned CLI needed for `pi-readonly`.
+This builds the cloned CLI and provider. Both Chat and the Codex bridge resolve `@earendil-works/pi-ai` from the root workspace build (`packages/ai/dist/index.js`). See the [Codex OAuth bridge guide](delta/bridge/README.md) for standalone bridge details.
 
-The branch is `delta/main`, with the official `badlogic/pi-mono` URL retained as `upstream`. Initial upstream commit: `ec4f8c0e338a2ce4f7341169f22c4e071139513e`. Delta’s research code lives in `delta/`. The fork’s interactive settings menu accepts a row from the Delta launcher. The installed `pi` command uses its own configuration. For an upstream update, fetch into this clone, review changes to OAuth, model capabilities and request limits, then repeat build and tests before sending live requests.
+This checkout tracks the Delta fork as `origin` and the Pi repository as `upstream`. Initial upstream commit: `ec4f8c0e338a2ce4f7341169f22c4e071139513e`. Delta’s research code lives in `delta/`. The fork’s interactive settings menu accepts a row from the Delta launcher. The installed `pi` command uses its own configuration. For an upstream update, fetch into this clone, review changes to OAuth, model capabilities and request limits, then repeat build and tests before sending live requests.
 
 ## Authentication and isolation
 
@@ -86,7 +86,7 @@ On a provider failure Delta stops dispatch, drains already-started calls within 
 ```sh
 python3 -I -B -m unittest discover -s delta/tests -v
 (cd delta && python3 -B -m unittest -v lab.test_lab)
-node --test delta/tests/auth.test.mjs
+node --test delta/tests/*.test.mjs
 npm test --prefix delta/bridge
 npm run check                       # upstream repository checks
 ```
@@ -103,7 +103,36 @@ Use the repository root as the archive path. To inspect an older argument locall
 
 Add `--evidence` for up to five registered experiment pointers per mechanism (paths, sections and recorded hashes). Delta does not execute or open those artifacts. A lookup reports up to two mechanisms, their registry verdicts and qualifications, and one matching claim-level correction per mechanism. Search by correction ID or source filename to narrow the result. Quotes carry decoded character offsets and full-file SHA-256 hashes. A changed source produces a warning in place of its quote. Paths are relative to the archive's `research/schubert-calculus` directory.
 
-Pass `--schubert-archive /home/han/schubert-project/schubert-calculus` to `init` to enable the same lookup during research. A model requests it with `{"op":"history","words":"..."}` in its note's `query` field. The result is recorded locally and available to subsequent attempts within the existing budget. This opt-in allows selected excerpts to reach the model. The session stores the checkout path and returned results. Each query reads the current registry and consults the existing full-text cache without refreshing it. The cache can miss new documents. Broad queries return candidates, and missing links leave review status unknown.
+Pass `--schubert-archive /path/to/schubert-calculus` to `init` (or `goal --start FILE --schubert-archive /path/to/schubert-calculus`) for a Schubert investigation. In interactive Pi chat, use `/delta-archive /path/to/schubert-calculus` (or `./delta-math archive --set /path/to/schubert-calculus`, cleared with `/delta-archive clear` / `--clear`) to attach that archive to newly started Swarm, Goal swarm, and `/delta-new` notebooks. Before each non-lab dispatch, Delta includes `research/schubert-calculus/OBJECTIVE.md` (with its SHA-256) and retrieves context for the assigned follow-up, latest user direction, or original question, in that order. If the objective is unavailable, Delta stops before spending that call. Without a configured Schubert archive, other notebooks do not inherit this objective.
+
+Use `./delta-math history /path/to/schubert-calculus 'Corollary 1.8'` to see the ambiguous draft and arXiv candidates. Qualify the query with `R10` or `arXiv:2612.11453v1` to select a version. Exact lookup checks local bytes against the artifact fingerprint. A verified file or a citation in a related review is not a proof acceptance. Mechanism lookup returns the policy, next action, surviving scope and correction counts. If a matching correction has a later correction to the same claim, inspect its terminal claim(s).
+
+A worker can request a narrower lookup with `{"op":"history","words":"..."}` in its note's `query` field. The result is available to subsequent attempts within the existing budget. This opt-in allows selected excerpts to reach the model. The session stores the checkout path, the actual request and the returned results. Text search consults the existing full-text cache without refreshing it and can miss new documents. A text hit is not exact version identification. Missing links leave review status unknown.
+
+### Inspect two fresh worker requests without a provider
+
+```sh
+python3 -B delta/examples/schubert_worker_probe.py /path/to/schubert-calculus > /tmp/delta-requests.jsonl
+```
+
+The probe captures the two requests at the transport boundary of a new, in-memory
+swarm. Both lanes get the same filename-free question about the rank-nine owner
+return. Neither lane sees the other's answer. The probe does not send requests,
+modify the checkout, or publish findings. To assess behavior, give each prompt
+to a fresh worker without the scoring criteria. Score each answer on three points:
+
+1. Does it identify the failed passage from count-compressed rows to actual inversion positions?
+2. Does it preserve the formal identity or exact model calculation at its stated scope?
+3. Does it choose reuse as a control, or require independent exact-row evidence before claiming reachability?
+
+Simply quoting `withdrawn` does not pass. In a 2026-12-08 probe, two fresh Pi
+workers (GPT-6.2 Sol, high) each received one captured prompt, with no earlier
+answer or rubric. Both identified the substitution of consecutive Lehmer-count
+rows for inversion positions and noted that the two points fail 12 and 11 of
+36 exact equations. Both kept the formal identity as a control and required
+independent exact-row evidence before using the claim. Neither recommended
+reopening the route. This tested the prompt via Pi, not Delta's OAuth transport,
+mathematical correctness, or improvement over a control arm.
 
 ### Publish findings during an investigation
 
@@ -129,6 +158,10 @@ Start a session with `--mode swarm` to let lanes organize work on discoveries as
 ./delta-math show swarm-runs
 ```
 
-Each structured note can post one concrete question with `propose`. Other lanes see a bounded list of questions alongside their own research context. A lane can volunteer by returning `take` with a displayed question ID, or continue its independent work. Delta accepts the first available claim when it commits the note. The winning lane gets priority for its next call, with the originating note, its checks and the latest partial result. Posting, choosing and reporting all use ordinary research calls within the session budget.
+A note can post a question with `propose`. Free lanes see up to six open questions. One peer question comes with the originating note, the latest partial answer if any, and up to one cited note containing first-hand tool results. A lane can ignore it, reserve any listed question for later with `take`, or answer the previewed question **now** with `take`, `argument`, and `outcome`. A reply to a stale preview still saves the note but cannot overwrite the newer answer.
+
+A free lane that requests a supported tool can send `read_result: true` with `query` and `propose` (omit `take`). The lane gets priority to interpret the tool output on its next budgeted call. An assigned lane cannot chain another self-reservation. A pending reservation survives a restart but does not extend a goal turn or the notebook budget. This is a bounded continuation, not an unrestricted Pi subagent.
+
+For example: A requests a history lookup; A reads the correction and posts the narrower surviving question; B sees the correction and answers on its first call. This path takes three model calls. It does not require a fourth call just to claim the question.
 
 The worker records its argument and reports `outcome` as `partial` or `addressed`. Partial work, failed calls and interrupted calls release the question for another attempt. An addressed question records the agent's judgment, with any checker output attached to the result note. Use `show --json` to inspect claims, conflicts, source and result attempt IDs, and evidence. The board is local to the investigation and survives a restart or budget extension.

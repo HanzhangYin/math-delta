@@ -7,7 +7,7 @@ This page documents the standalone `main.mjs` commands and Delta's `--auth priva
 ## Set up this checkout
 
 1. Use Node.js 22.19 or later on a Unix-like system.
-2. From the clone root, run `npm ci --prefix delta/bridge --ignore-scripts`. This installs the pinned Pi AI package into the bridge. No root install, Pi workspace build, or global CLI is required.
+2. From the clone root, build the root workspace (`npm ci --ignore-scripts`, `npm run hydrate:model-data`, `npm run build:offline`). The bridge resolves `@earendil-works/pi-ai` directly from the workspace build (`packages/ai/dist/index.js`); no separate `delta/bridge/node_modules/` install is used.
 3. Run `node delta/bridge/main.mjs models` to list model IDs and supported efforts. This command does not use the network or require credentials. The catalog does not establish your account's entitlement to a model.
 4. Run `node delta/bridge/main.mjs login` directly in your terminal. Choose browser login or device-code login. Use the OpenAI page to sign in to the intended account and workspace.
    - **Browser:** Open the displayed OpenAI URL. The bridge waits for a local callback on `127.0.0.1:1455`. Do not run other sign-ins on that port at the same time. Over SSH, create a local forward with `ssh -L 1455:127.0.0.1:1455 user@host`, then run `login` in that SSH session. Do not paste the redirect URL or authorization code.

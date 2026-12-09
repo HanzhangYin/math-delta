@@ -89,6 +89,17 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
         self.assertIn('error', fit([True,1,2,3], 1))
         self.assertIn('error', fit(list(range(100)), 1))
 
+    def test_code_files_and_id_exclude_tests(self):
+        root = Path(__file__).resolve().parents[1]
+        rels = {p.relative_to(root).as_posix() for p in archive.code_files()}
+        self.assertIn('archive.py', rels)
+        self.assertIn('bridge/package.json', rels)
+        self.assertNotIn('bridge/package-lock.json', rels)
+        self.assertIn('lab/oracle.py', rels)
+        self.assertNotIn('lab/test_lab.py', rels)
+        self.assertFalse(any(Path(r).name.startswith('test_') for r in rels))
+        self.assertRegex(archive.code_id(), r'^[0-9a-f]{64}$')
+
 
 if __name__ == '__main__':
     unittest.main()

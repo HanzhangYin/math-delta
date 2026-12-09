@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const launcher = fileURLToPath(new URL("../delta-math", import.meta.url));
@@ -35,20 +35,34 @@ async function withProblemFile(problem, action) {
 	} finally { await rm(dir, { recursive: true, force: true }); }
 }
 
-function createNotebook(name, mode, problem, calls) {
-	return withProblemFile(problem, path =>
-		cli(["init", name, "--mode", mode, "--problem", path, ...(calls ? ["--calls", calls] : [])]));
-}
-
-export function notebooks(pi, publishSettings) {
-	const marker = new URL("../.delta/pi/swarm-enabled", import.meta.url);
+export function notebooks(pi, publishSettings, { marker = new URL("../.delta/pi/swarm-enabled", import.meta.url), runCli = cli } = {}) {
+	const createNotebook = (name, mode, problem, calls, schubertArchive) =>
+		withProblemFile(problem, path =>
+			runCli([
+				"init", name, "--mode", mode, "--problem", path,
+				...(calls ? ["--calls", calls] : []),
+				...(schubertArchive ? ["--schubert-archive", schubertArchive] : []),
+			]));
 	let mode;
 	let goal;
 	let setting;
+	let archivePath;
 	function modeStatus(ctx) {
 		setting.currentValue = mode;
-		const title = goal ? clean(goal.problem).replace(/\s+/g, " ").slice(0, 70) : "enter an objective";
-		ctx.ui.setStatus("delta-mode", (mode === "Goal swarm" ? mode + " · " + title : mode) + " · /settings");
+		const archiveLabel = archivePath ? ` · archive:${clean(basename(archivePath))}` : "";
+		if (mode === "Goal swarm") {
+			if (goal) {
+				const title = clean(goal.problem).replace(/\s+/g, " ").slice(0, 70);
+				const goalArchive = goal.schubert_archive ? ` · archive:${clean(basename(goal.schubert_archive))}` : "";
+				ctx.ui.setStatus("delta-mode", `${mode} · ${title}${goalArchive} · /settings`);
+			} else {
+				ctx.ui.setStatus("delta-mode", `${mode} · enter an objective${archiveLabel} · /settings`);
+			}
+		} else if (mode === "Swarm") {
+			ctx.ui.setStatus("delta-mode", `${mode}${archiveLabel} · /settings`);
+		} else {
+			ctx.ui.setStatus("delta-mode", `${mode} · /settings`);
+		}
 	}
 	function setMode(value, ctx) {
 		const temp = new URL(marker.href + "." + randomUUID());
@@ -65,10 +79,10 @@ export function notebooks(pi, publishSettings) {
 		} finally { rmSync(temp, { force: true }); }
 		modeStatus(ctx);
 	}
-	const list = async (signal) => JSON.parse(await cli(["list", "--problems"], signal));
+	const list = async (signal) => JSON.parse(await runCli(["list", "--problems"], signal));
 	const overview = async (name, signal) => {
 		if (!validName.test(name)) throw new Error("Enter a valid notebook name.");
-		return JSON.parse(await cli(["show", name, "--overview"], signal));
+		return JSON.parse(await runCli(["show", name, "--overview"], signal));
 	};
 	const status = (ctx, n) => ctx.ui.setStatus("delta", n
 		? clean(`Delta · ${n.session} · ${n.mode} · ${n.used}/${n.calls} calls`) : undefined);
@@ -88,7 +102,14 @@ export function notebooks(pi, publishSettings) {
 			onChange: value => setMode(value, ctx),
 		};
 		publishSettings([setting]);
-		goal = JSON.parse(await cli(["goal"]));
+		goal = JSON.parse(await runCli(["goal"]));
+		const savedArchive = JSON.parse(await runCli(["archive"]));
+		if (savedArchive?.warning) {
+			archivePath = undefined;
+			ctx.ui.notify(clean(savedArchive.warning), "warning");
+		} else {
+			archivePath = savedArchive?.path;
+		}
 		modeStatus(ctx);
 		status(ctx);
 	});
@@ -138,7 +159,7 @@ export function notebooks(pi, publishSettings) {
 		const calls = await ctx.ui.input("Research call budget (1–512, leave empty for checkout default)");
 		if (calls === undefined) return;
 		if (calls && !/^\d+$/.test(calls)) throw new Error("Enter an integer call budget.");
-		await createNotebook(name, mode, problem, calls);
+		await createNotebook(name, mode, problem, calls, archivePath);
 		await inspect(name, ctx);
 	});
 
@@ -158,20 +179,21 @@ export function notebooks(pi, publishSettings) {
 				if (goal) {
 					followUp = problem;
 				} else {
-					goal = JSON.parse(await withProblemFile(problem, path => cli(["goal", "--start", path])));
+					goal = JSON.parse(await withProblemFile(problem, path =>
+						runCli(["goal", "--start", path, ...(archivePath ? ["--schubert-archive", archivePath] : [])])));
 					modeStatus(ctx);
 				}
 				name = goal.session;
 			} else if (problem) {
-				await createNotebook(name, "swarm", problem);
+				await createNotebook(name, "swarm", problem, undefined, archivePath);
 			}
 			const n = await overview(name, controller.signal);
 			ctx.ui.setStatus("delta", clean(`Running ${name} · ${n.mode} · /delta-stop`));
 			try {
 				const args = ["run", name];
 				if (goalTurn) args.push("--goal-turn");
-				if (followUp) await withProblemFile(followUp, path => cli([...args, "--follow-up", path], controller.signal));
-				else await cli(args, controller.signal);
+				if (followUp) await withProblemFile(followUp, path => runCli([...args, "--follow-up", path], controller.signal));
+				else await runCli(args, controller.signal);
 			} finally {
 				await inspect(name, ctx);
 			}
@@ -201,7 +223,7 @@ export function notebooks(pi, publishSettings) {
 	});
 	command("goal", "Show the active goal, start one with /goal OBJECTIVE, or detach it with /goal clear", async (text, ctx) => {
 		if (running) throw new Error("Wait for this run or use /delta-stop.");
-		goal = JSON.parse(await cli(text === "clear" ? ["goal", "--clear"] : ["goal"]));
+		goal = JSON.parse(await runCli(text === "clear" ? ["goal", "--clear"] : ["goal"]));
 		modeStatus(ctx);
 		if (!text || text === "clear") {
 			ctx.ui.notify(goal ? clean(goal.session + " · " + goal.problem) : "No active goal. Use /goal OBJECTIVE.", "info");
@@ -211,6 +233,41 @@ export function notebooks(pi, publishSettings) {
 		setMode("Goal swarm", ctx);
 		if (mode === "Goal swarm") startRun(undefined, ctx, text, true);
 	});
+	command("delta-archive", "Show, attach or clear the Schubert archive for new swarm runs: /delta-archive [PATH|clear]", async (text, ctx) => {
+		if (!text) {
+			const saved = JSON.parse(await runCli(["archive"]));
+			if (saved?.warning) {
+				archivePath = undefined;
+				modeStatus(ctx);
+				ctx.ui.notify(clean(saved.warning), "warning");
+			} else {
+				archivePath = saved?.path;
+				modeStatus(ctx);
+				ctx.ui.notify(
+					archivePath
+						? clean(`Schubert archive for new swarm runs: ${archivePath}`)
+						: "No Schubert archive attached. Use /delta-archive PATH.",
+					"info",
+				);
+			}
+			return;
+		}
+		if (running) throw new Error("Wait for this run or use /delta-stop.");
+		if (text === "clear") {
+			await runCli(["archive", "--clear"]);
+			archivePath = undefined;
+			modeStatus(ctx);
+			ctx.ui.notify("Detached Schubert archive for new swarm runs.", "info");
+			return;
+		}
+		const saved = JSON.parse(await runCli(["archive", "--set", text]));
+		archivePath = saved.path;
+		modeStatus(ctx);
+		ctx.ui.notify(
+			clean(`Attached Schubert archive for new swarm runs: ${archivePath}${goal ? " (the active goal keeps its existing archive)" : ""}`),
+			"info",
+		);
+	});
 	command("delta-run", "Start or resume research: /delta-run NAME", (name, ctx) => startRun(name, ctx));
 	command("delta-stop", "Interrupt this chat's active research run", async (_args, ctx) => {
 		if (running) running.controller.abort();
@@ -219,7 +276,7 @@ export function notebooks(pi, publishSettings) {
 	command("delta-extend", "Add research calls: /delta-extend NAME N", async (args, ctx) => {
 		const [name, calls, extra] = args.split(/\s+/);
 		if (!validName.test(name) || !/^\d+$/.test(calls) || extra) throw new Error("Use /delta-extend NAME N.");
-		ctx.ui.notify(await cli(["extend", name, calls]), "info");
+		ctx.ui.notify(await runCli(["extend", name, calls]), "info");
 		status(ctx, await overview(name));
 	});
 }

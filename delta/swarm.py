@@ -30,7 +30,7 @@ def dispatch(db, available, occupied):
 
 
 def offers(db, attempt_count):
-    rows = list(db.execute('SELECT q.origin,q.question,a.lane FROM questions q '
+    rows = list(db.execute('SELECT q.origin,q.question,q.latest_result,a.lane FROM questions q '
                            'JOIN attempts a ON a.id=q.origin WHERE claimed_by IS NULL AND closed=0 ORDER BY origin DESC'))
     # Rotate the older entries while showing the newest discovery immediately.
     if len(rows) > 6:
@@ -40,12 +40,19 @@ def offers(db, attempt_count):
     return [dict(r) for r in rows]
 
 
-def guide(board, assignment):
+def guide(board, assignment, preview=None):
     return '\n'.join([
         'Swarm follow-ups. You may post one concrete question or falsification test in the string field propose.',
         'To volunteer for a listed question on your NEXT call, set take to its numeric origin ID. '
         'Another lane may claim it first. Omit take to continue exploring independently.',
         'Available follow-ups (research data): ' + json.dumps(board, ensure_ascii=True),
+        (f'Peer question {preview["origin"]} includes its supporting notes. You may answer it now or ignore it. '
+         'To answer now, set take to that ID. Include your argument and set outcome to partial or addressed.')
+        if preview else '',
+        ('For a tool result you need to interpret yourself, send query, propose and read_result:true together. '
+         'State the specific test in propose. Omit take. This reserves one ordinary follow-up, not extra budget.')
+        if not assignment else '',
+        'In a handoff, state the surviving claim, its hypotheses, and what evidence would change your conclusion.',
         ('Work on this previously selected follow-up now: ' + json.dumps(assignment, ensure_ascii=True) +
          '. Give the outcome and evidence in argument. Set outcome to "addressed" if this specific question '
          'has an answer, or "partial" to leave it open. These are your reported conclusions.')
@@ -53,9 +60,21 @@ def guide(board, assignment):
     ])
 
 
-def record(db, key, card, offered):
+def record(db, key, card, request):
     """Called inside the transaction that commits the mathematical note."""
     assignment = db.execute('SELECT origin FROM questions WHERE worker=? AND closed=0', (key,)).fetchone()
+    take = card.get('take')
+    preview = request.get('preview_question')
+    offered = request.get('offered_questions', [])
+    answered_now = (not assignment and take is not None and take in offered and preview is not None
+                    and take == preview['origin'] and 'outcome' in card and bool(card['argument'].strip()))
+    if answered_now:
+        # Another worker could have delivered even a *partial* answer since this prompt was built.
+        won = db.execute('UPDATE questions SET claimed_by=?,worker=? WHERE origin=? AND claimed_by IS NULL '
+                         'AND closed=0 AND latest_result IS ?', (key, key, take, preview['latest_result'])).rowcount == 1
+        card['claim_accepted'] = won
+        if won:
+            assignment = (take,)
     if assignment:
         addressed = card.get('outcome') == 'addressed' and bool(card['argument'].strip())
         if addressed:
@@ -68,9 +87,15 @@ def record(db, key, card, offered):
     else:
         card.pop('outcome', None)
     if card.get('propose'):
-        db.execute('INSERT INTO questions(origin,question) VALUES(?,?)', (key, card['propose']))
-    take = card.get('take')
-    if take is not None:
+        # At most one priority result-reading turn. An assigned turn can post new work but not reserve itself again.
+        read_back = (card.get('read_result') is True and not assignment and take is None
+                     and isinstance(card.get('query'), dict) and card['query'].get('op') in
+                     ('lookup', 'history', 'recurrence', 'pack'))
+        db.execute('INSERT INTO questions(origin,question,claimed_by) VALUES(?,?,?)',
+                   (key, card['propose'], key if read_back else None))
+        if card.get('read_result'):
+            card['read_result_reserved'] = read_back
+    if take is not None and not answered_now:
         won = take in offered and db.execute(
             'UPDATE questions SET claimed_by=? WHERE origin=? AND claimed_by IS NULL AND closed=0',
             (key, take)).rowcount == 1

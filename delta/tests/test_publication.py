@@ -21,6 +21,7 @@ class Publication(unittest.IsolatedAsyncioTestCase):
         self.checkout = Path(temp.name)
         root = self.checkout / 'research/schubert-calculus'
         root.mkdir(parents=True)
+        (root / 'OBJECTIVE.md').write_text('Fixture investigation objective.')
         (root / 'mechanisms.json').write_text(json.dumps(dict(schema_version=2, mechanisms=[], corrections=[])))
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)

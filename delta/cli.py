@@ -44,12 +44,16 @@ def parser():
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('models', help='list Codex catalog models and efforts (not account entitlements)')
     sub.add_parser('login', help='authorize Codex for this project only')
-    sub.add_parser('notebook', help='open the earlier notebook-only terminal')
     sub.add_parser('plain', help='open the line-based session menu')
     goal = sub.add_parser('goal', help='show or select the active goal notebook for this checkout')
     select = goal.add_mutually_exclusive_group()
     select.add_argument('--start', type=Path, metavar='PROBLEM_FILE')
     select.add_argument('--clear', action='store_true')
+    goal.add_argument('--schubert-archive', type=Path, help='connect the new goal notebook to this Schubert checkout')
+    arch = sub.add_parser('archive', help='show or select the optional Schubert archive for interactive Pi swarm mode')
+    arch_select = arch.add_mutually_exclusive_group()
+    arch_select.add_argument('--set', type=Path, metavar='CHECKOUT')
+    arch_select.add_argument('--clear', action='store_true')
     listing = sub.add_parser('list', help='list local investigations')
     listing.add_argument('--problems', action='store_true', help='include a short problem statement for each session as JSON')
     conf = sub.add_parser('config', help='inspect optional checkout-local defaults')
@@ -106,7 +110,47 @@ def lock(folder):
         yield
 
 
+def validate_schubert_archive(path):
+    from history import local
+    try:
+        base = path.resolve()
+        local(base, 'research/schubert-calculus/mechanisms.json')
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise SystemExit(str(exc))
+    return str(base)
+
+
+def select_archive(args):
+    profile = SESSIONS.parent / 'pi'
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pointer = profile / 'schubert-archive'
+    with lock(profile):
+        if args.clear:
+            pointer.unlink(missing_ok=True)
+            return None
+        if args.set is not None:
+            resolved = validate_schubert_archive(args.set)
+            tmp = pointer.with_suffix('.tmp')
+            tmp.write_text(resolved, encoding='utf-8')
+            tmp.replace(pointer)
+            return dict(path=resolved)
+        if not pointer.exists():
+            return None
+        saved = pointer.read_text(encoding='utf-8').strip()
+        from history import local
+        try:
+            if not saved:
+                raise ValueError('Empty archive path.')
+            resolved = Path(saved).resolve()
+            local(resolved, 'research/schubert-calculus/mechanisms.json')
+        except (ValueError, OSError, RuntimeError):
+            return dict(path=saved, warning='Configured Schubert archive is unavailable. Use /delta-archive to update or clear it.')
+        return dict(path=str(resolved))
+
+
 def select_goal(args):
+    if args.schubert_archive is not None and args.start is None:
+        raise SystemExit('--schubert-archive requires --start.')
     profile = SESSIONS.parent / 'pi'
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
     pointer = profile / 'active-goal'
@@ -117,8 +161,11 @@ def select_goal(args):
             if pointer.exists():
                 raise SystemExit('A goal is already selected. Use /goal to inspect it or /goal clear to start another.')
             session = 'goal-' + uuid.uuid4().hex
+            init_args = ['init', session, '--problem', str(args.start), '--mode', 'swarm']
+            if args.schubert_archive is not None:
+                init_args.extend(['--schubert-archive', str(args.schubert_archive)])
             with redirect_stdout(io.StringIO()):
-                main(['init', session, '--problem', str(args.start), '--mode', 'swarm'])
+                main(init_args)
             tmp = pointer.with_suffix('.tmp')
             tmp.write_text(session)
             tmp.replace(pointer)
@@ -129,7 +176,8 @@ def select_goal(args):
         if not path.is_file():
             raise SystemExit('Goal notebook is missing. Use /goal clear to select a new one.')
         with closing(archive.connect(path)) as db:
-            return dict(session=session, problem=archive.config(db)['problem'])
+            cfg = archive.config(db)
+            return dict(session=session, problem=cfg['problem'], schubert_archive=cfg.get('schubert_archive'))
 
 
 def summary(db):
@@ -152,6 +200,21 @@ def summary(db):
     extra = {'questions': swarm.board_status(db)} if cfg['mode'] == 'swarm' else {}
     return dict(**extra, config=cfg, attempts=attempts, measured_usage=usage, verified_instance_best=best,
                 seconds_to_first_positive_certificate=first)
+
+
+def upstream_base():
+    """Return the current merge-base with upstream/main, or None if git info is unavailable."""
+    try:
+        out = subprocess.check_output(
+            ['git', 'merge-base', 'HEAD', 'upstream/main'],
+            cwd=runtime.ROOT,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out or None
 
 
 def main(argv=None):
@@ -185,8 +248,6 @@ def main(argv=None):
         # Validate file defaults with the same argparse rules, then apply CLI overrides.
         argv = argv[:1] + ['--' + k.replace('_', '-') + '=' + str(v) for k, v in defaults.items()] + argv[1:]
     args = parser().parse_args(argv)
-    if args.cmd == 'notebook':
-        os.execlp('node', 'node', str(runtime.ROOT / 'delta/workspace.mjs'))
     if args.cmd == 'plain':
         from terminal import terminal
         return terminal(SESSIONS, main)
@@ -203,6 +264,9 @@ def main(argv=None):
         return subprocess.call(['node', str(runtime.BRIDGE), args.cmd], cwd=runtime.ROOT, env=runtime.environment())
     if args.cmd == 'goal':
         print(archive.pack(select_goal(args)))
+        return 0
+    if args.cmd == 'archive':
+        print(archive.pack(select_archive(args)))
         return 0
     if args.cmd == 'list':
         paths = sorted(SESSIONS.glob('*/archive.sqlite'))
@@ -232,13 +296,7 @@ def main(argv=None):
                 raise SystemExit('--publish-history requires --schubert-archive.')
             cfg['publication_id'] = uuid.uuid4().hex
         if args.schubert_archive:
-            from history import local
-            base = args.schubert_archive.resolve()
-            try:
-                local(base, 'research/schubert-calculus/mechanisms.json')
-            except ValueError as e:
-                raise SystemExit(str(e))
-            cfg['schubert_archive'] = str(base)
+            cfg['schubert_archive'] = validate_schubert_archive(args.schubert_archive)
         if len(args.source) > 8:
             raise SystemExit('Supply at most eight reference files.')
         from library import snapshot
@@ -261,7 +319,7 @@ def main(argv=None):
                 raise SystemExit('Problem must contain 1..24576 bytes of nonempty UTF-8 text.')
             cfg['problem'] = raw.decode('utf-8')
         cfg['format'] = 1
-        cfg['upstream_base'] = 'ec4f8c0e338a2ce4f7341169f22c4e071139513e'
+        cfg['upstream_base'] = upstream_base()
         SESSIONS.mkdir(mode=0o700, parents=True, exist_ok=True)
         folder.mkdir(mode=0o700)
         with closing(archive.connect(path)) as db:

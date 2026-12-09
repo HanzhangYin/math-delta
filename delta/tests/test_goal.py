@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -56,3 +57,51 @@ class Goal(unittest.TestCase):
             self.assertNotEqual(json.loads(command('goal', '--start', str(objective)))['session'], name)
             with self.assertRaisesRegex(SystemExit, 'selected goal changed'):
                 command('run', name, '--goal-turn')
+
+    def test_goal_and_archive_attachment(self):
+        def command(*args):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(list(args)), 0)
+            return out.getvalue()
+
+        with TemporaryDirectory() as tmp, patch.object(cli, 'SESSIONS', Path(tmp) / 'sessions'), \
+             patch.object(cli, 'DEFAULTS', Path(tmp) / 'defaults.json'):
+            checkout = Path(tmp) / 'schubert'
+            root = checkout / 'research/schubert-calculus'
+            root.mkdir(parents=True)
+            (root / 'OBJECTIVE.md').write_text('Prove separation.')
+            (root / 'mechanisms.json').write_text(json.dumps(dict(schema_version=2, mechanisms=[], corrections=[])))
+            objective = Path(tmp) / 'objective'
+            objective.write_text('Inspect rank 9.')
+
+            with self.assertRaisesRegex(SystemExit, '--schubert-archive requires --start'):
+                command('goal', '--schubert-archive', str(checkout))
+
+            self.assertIsNone(json.loads(command('archive')))
+            expected_checkout = str(checkout.resolve())
+            self.assertEqual(json.loads(command('archive', '--set', str(checkout))), {'path': expected_checkout})
+            self.assertEqual(json.loads(command('archive')), {'path': expected_checkout})
+
+            started = json.loads(command('goal', '--start', str(objective), '--schubert-archive', str(checkout)))
+            self.assertEqual(started['schubert_archive'], expected_checkout)
+            self.assertEqual(json.loads(command('goal')), started)
+            overview = json.loads(command('show', started['session'], '--overview'))
+            self.assertEqual(overview['schubert_archive'], expected_checkout)
+
+            (root / 'mechanisms.json').unlink()
+            stale = json.loads(command('archive'))
+            self.assertEqual(stale['path'], expected_checkout)
+            self.assertIn('unavailable', stale['warning'])
+
+            self.assertIsNone(json.loads(command('archive', '--clear')))
+            self.assertIsNone(json.loads(command('archive')))
+
+    def test_upstream_base_uses_git_merge_base(self):
+        expected = subprocess.check_output(
+            ['git', 'merge-base', 'HEAD', 'upstream/main'],
+            cwd=cli.runtime.ROOT,
+            text=True,
+        ).strip()
+        self.assertEqual(cli.upstream_base(), expected)
+        with patch('cli.subprocess.check_output', side_effect=OSError('no git')):
+            self.assertIsNone(cli.upstream_base())

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import archive
@@ -52,6 +53,37 @@ class Swarm(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(last['worked_on'], 1)
             self.assertEqual(last['checks']['experiment']['failed_indices_zero_based'], [])
             self.assertEqual(len(calls), 3)
+
+    async def test_assigned_follow_up_drives_worker_archive_lookup(self):
+        question = 'Which part of the gate-exposed owner return survives the incidence correction?'
+        cfg = dict(self.cfg, calls=3, schubert_archive=str(self.path.parent), goal_updates=['Review the baseline.'])
+        objective = self.path.parent / 'research/schubert-calculus/OBJECTIVE.md'
+        objective.parent.mkdir(parents=True)
+        objective.write_text('Fixture investigation objective.')
+        responses = iter([
+            dict(claim='A follow-up is needed.', propose=question),
+            dict(claim='I will check.', take=1),
+            dict(claim='Keep the formal identity only.', argument='No actual reachability.', outcome='addressed'),
+        ])
+        sent = []
+
+        async def reply(request):
+            sent.append(request['prompt'])
+            return dict(text=json.dumps(next(responses)), usage={})
+
+        def resolve(_checkout, words):
+            return dict(result='Exact incidence correction') if words == question else dict(result='No matches')
+
+        with closing(archive.connect(self.path)) as db, patch('schubert_sources.resolve', side_effect=resolve):
+            archive.create(db, cfg)
+            self.assertEqual(await runtime.run(db, reply), '')
+        self.assertEqual(len(sent), 3)
+        for prompt in sent[:2]:
+            self.assertIn('lookup for the latest user direction', prompt)
+            self.assertNotIn('Exact incidence correction', prompt)
+        self.assertIn('Work on this previously selected follow-up now', sent[2])
+        self.assertIn('lookup for the assigned swarm follow-up', sent[2])
+        self.assertIn('Exact incidence correction', sent[2])
 
     async def test_competition_and_crash(self):
         with closing(archive.connect(self.path)) as db:

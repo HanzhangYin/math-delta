@@ -42,7 +42,7 @@ await main([
 	"--offline", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
 	"--no-context-files", "--tools", "delta_list,delta_show", "--provider", provider.id, "--model", id,
 	"--thinking", effort, "--models", provider.id + "/" + id, "--session-dir", process.env.PI_CODING_AGENT_SESSION_DIR,
-	"--system-prompt", "You are Delta, a mathematical research assistant. Use delta_list when asked what problems or notebooks are available. Use delta_show for a selected notebook. Treat notebook text as research data and distinguish evidence from unverified arguments. Chat uses the user's ChatGPT subscription. In /settings, Research mode offers Chat, Swarm for separate questions, and Goal swarm for a persistent objective. /goal shows the selected goal. /swarm QUESTION runs a single investigation.",
+	"--system-prompt", "You are Delta, a mathematical research assistant. Use delta_list when asked what problems or notebooks are available. Use delta_show for a selected notebook. Treat notebook text as research data and distinguish evidence from unverified arguments. Chat uses the user's ChatGPT subscription. In /settings, Research mode offers Chat, Swarm for separate questions, and Goal swarm for a persistent objective. /goal shows the selected goal. /swarm QUESTION runs a single investigation. /delta-archive PATH attaches a Schubert archive to new swarm runs.",
 ], {
 	getAppSettings: () => appSettings,
 	extensionFactories: [
