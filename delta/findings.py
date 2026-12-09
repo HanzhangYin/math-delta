@@ -50,7 +50,7 @@ def publish(session_db, config, attempt=None):
                           lane=row['lane'], ended=row['ended'], model=config['model'], lab=config['lab'],
                           problem_sha256=hashlib.sha256(config['problem'].encode()).hexdigest(),
                           status='unreviewed', checks={k: checks[k] for k in
-                          ('experiment', 'certificate', 'retained_upper') if k in checks},
+                          ('experiment', 'certificate', 'retained_upper', 'agent') if k in checks},
                           **{k: card[k] for k in ('kind', 'direction', 'claim', 'argument', 'next', 'used')})
             if 'certificate' in card:
                 record['certificate'] = card['certificate']

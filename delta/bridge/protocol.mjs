@@ -20,6 +20,7 @@ const MESSAGES = {
 	RATE_LIMIT: "Codex rejected the request because of a rate or usage limit.",
 	INCOMPLETE: "Codex did not return a complete text answer.",
 	PROVIDER_FAILED: "Codex could not complete the request.",
+	SANDBOX_UNAVAILABLE: "The local bubblewrap sandbox is unavailable. Cannot run coding workers unsandboxed.",
 	INTERNAL: "The bridge could not complete the operation.",
 };
 
@@ -33,13 +34,18 @@ export class BridgeError extends Error {
 export function formatError(error) {
 	const code = error instanceof BridgeError && Object.hasOwn(MESSAGES, error.code) ? error.code : "INTERNAL";
 	let counters = "";
-	if (code === "INCOMPLETE" && error.usage) {
-		const safe = {};
-		for (const k of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"]) {
-			const n = error.usage[k];
-			if (Number.isSafeInteger(n) && n >= 0) safe[k] = n;
+	if (code === "INCOMPLETE" || code === "TIMEOUT") {
+		if (error.usage && typeof error.usage === "object") {
+			const safe = {};
+			for (const k of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"]) {
+				const n = error.usage[k];
+				if (Number.isSafeInteger(n) && n >= 0) safe[k] = n;
+			}
+			counters += `usage: ${JSON.stringify(safe)}\n`;
 		}
-		counters = `usage: ${JSON.stringify(safe)}\n`;
+		if (Number.isSafeInteger(error.steps) && error.steps >= 0) {
+			counters += `steps: ${error.steps}\n`;
+		}
 	}
 	return `codex-bridge: ${code}: ${MESSAGES[code]}\n${counters}`;
 }

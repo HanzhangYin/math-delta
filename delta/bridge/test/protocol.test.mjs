@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { test } from "node:test";
-import { runBridge } from "../protocol.mjs";
+import { BridgeError, formatError, runBridge } from "../protocol.mjs";
 
 const catalog = [{ id: "fixture-model", name: "Fixture", efforts: ["low", "high"], maxTokens: 4096, contextWindow: 16384 }];
 const valid = { model: "fixture-model", effort: "high", prompt: "A theorem.\n", maxTokens: 32, timeoutMs: 50 };
@@ -65,4 +65,30 @@ test("unknown errors and command arguments are never printed", async () => {
 	const command = await run(["login", "must-not-echo"], "");
 	assert.match(command.stderr, /^codex-bridge: USAGE:/);
 	assert.doesNotMatch(command.stderr, /must-not-echo/);
+});
+
+test("formatError emits sanitized usage and steps for TIMEOUT and INCOMPLETE only", () => {
+	const timeoutErr = new BridgeError("TIMEOUT");
+	timeoutErr.usage = { input: 10, output: -1, totalTokens: 15, extra: 99 };
+	timeoutErr.steps = 2;
+	assert.equal(
+		formatError(timeoutErr),
+		'codex-bridge: TIMEOUT: The Codex request timed out.\nusage: {"input":10,"totalTokens":15}\nsteps: 2\n',
+	);
+
+	const incompleteErr = new BridgeError("INCOMPLETE");
+	incompleteErr.usage = { input: 5, output: 3 };
+	incompleteErr.steps = -1;
+	assert.equal(
+		formatError(incompleteErr),
+		'codex-bridge: INCOMPLETE: Codex did not return a complete text answer.\nusage: {"input":5,"output":3}\n',
+	);
+
+	const rateErr = new BridgeError("RATE_LIMIT");
+	rateErr.usage = { input: 5 };
+	rateErr.steps = 2;
+	assert.equal(
+		formatError(rateErr),
+		"codex-bridge: RATE_LIMIT: Codex rejected the request because of a rate or usage limit.\n",
+	);
 });

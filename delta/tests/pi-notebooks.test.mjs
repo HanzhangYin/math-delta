@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { notebooks } from "../pi-notebooks.mjs";
+import { formatBudget, notebooks, runCommand } from "../pi-notebooks.mjs";
 
 async function flushMicrotasks() {
 	for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -62,13 +62,13 @@ function createHarness(t, handler) {
 		},
 	};
 
-	const runCli = async (args, signal) => {
+	const runCli = async (args, signal, onProgress) => {
 		let capturedFile;
 		for (const flag of ["--problem", "--follow-up", "--start"]) {
 			const idx = args.indexOf(flag);
 			if (idx !== -1) capturedFile = readFileSync(args[idx + 1], "utf8");
 		}
-		const call = { args, signal, capturedFile };
+		const call = { args, signal, capturedFile, onProgress };
 		cliCalls.push(call);
 		return handler(args, signal, call);
 	};
@@ -353,4 +353,114 @@ test("input routing, active run interruption via /delta-stop and session_shutdow
 	}
 	await h.command("delta-extend", "good-1 5");
 	assert.ok(h.cliCalls.some((c) => c.args[0] === "extend" && c.args[1] === "good-1" && c.args[2] === "5"));
+});
+
+test("live progress streaming updates status cleanly and formatBudget displays model calls and tokens", async (t) => {
+	const overviews = new Map();
+	const capturedProgress = [];
+	const h = createHarness(t, (args, _signal, call) => {
+		if (args[0] === "goal") return "null";
+		if (args[0] === "archive") return "null";
+		if (args[0] === "init") {
+			overviews.set(args[1], {
+				session: args[1], mode: "swarm", used: 0, calls: 4, model_calls: 0, max_model_calls: 12,
+				total_tokens: 0, problem: "P", notes: [], questions: [],
+			});
+			return "Created";
+		}
+		if (args[0] === "show" && args[2] === "--overview") {
+			return JSON.stringify(overviews.get(args[1]));
+		}
+		if (args[0] === "run") {
+			assert.equal(args.at(-1), "--progress");
+			const onProgress = call.onProgress;
+			assert.equal(typeof onProgress, "function");
+			onProgress({ type: "attempt_start", lane: 0, used: 1, calls: 4 });
+			capturedProgress.push(h.statuses.get("delta"));
+			onProgress({ type: "step", lane: 0, step: 2, maxSteps: 8, wrappingUp: false });
+			capturedProgress.push(h.statuses.get("delta"));
+			onProgress({ type: "tool", lane: 0, step: 2, maxSteps: 8, tool: "run_python", target: "work/\x1b[31mcheck\n.py" });
+			capturedProgress.push(h.statuses.get("delta"));
+			onProgress({ type: "step", lane: 0, step: 8, maxSteps: 8, wrappingUp: true });
+			capturedProgress.push(h.statuses.get("delta"));
+			onProgress({ type: "attempt_failed", lane: 1, code: "TIMEOUT", used: 2, calls: 4 });
+			capturedProgress.push(h.statuses.get("delta"));
+			const ov = overviews.get(args[1]);
+			ov.used = 2;
+			ov.model_calls = 9;
+			ov.total_tokens = 3450;
+			return "Done";
+		}
+		throw new Error(`Unexpected CLI: ${args.join(" ")}`);
+	});
+
+	assert.equal(formatBudget({ used: 1, calls: 4 }), "1/4 attempts");
+	assert.equal(
+		formatBudget({ used: 2, calls: 6, model_calls: 9, max_model_calls: 12, total_tokens: 3450 }),
+		"2/6 attempts · 9/12 model calls · 3450 tok",
+	);
+
+	await h.start();
+	const done = h.nextNotification();
+	await h.command("swarm", "Stream progress test");
+	await done;
+
+	assert.equal(capturedProgress.length, 5);
+	assert.match(capturedProgress[0], /lane 0 · attempt 1\/4/);
+	assert.match(capturedProgress[1], /lane 0 · step 2\/8 · \/delta-stop/);
+	assert.doesNotMatch(capturedProgress[2], /[\x1b\n]/);
+	assert.match(capturedProgress[2], /run_python work\/ \[31mcheck \.py/);
+	assert.match(capturedProgress[3], /step 8\/8 \(wrap-up\)/);
+	assert.match(capturedProgress[4], /lane 1 failed \(TIMEOUT\) · 2\/4 attempts/);
+	assert.match(
+		h.statuses.get("delta"),
+		/^Delta · swarm-[0-9a-f]{8} · swarm · 2\/4 attempts · 9\/12 model calls · 3450 tok$/,
+	);
+});
+
+test("runCommand separates delta-progress stderr lines from regular stderr and stdout", async () => {
+	const events = [];
+	const okOut = await runCommand(
+		process.execPath,
+		[
+			"-e",
+			[
+				'process.stderr.write(\'delta-progress: {"type":"step","step":1,"maxSteps":3,"wrappingUp":false}\\n\');',
+				'process.stderr.write("delta-progress: {not-json}\\n");',
+				'process.stderr.write("nonfatal diagnostic\\n");',
+				'process.stderr.write(\'delta-progress: {"type":"tool","step":1,"maxSteps":3,"tool":"run_python","target":"a.py"}\');',
+				'process.stdout.write("  {\\"ok\\":true}\\n");',
+			].join(""),
+		],
+		undefined,
+		(ev) => events.push(ev),
+	);
+	assert.equal(okOut, '{"ok":true}');
+	assert.deepEqual(events, [
+		{ type: "step", step: 1, maxSteps: 3, wrappingUp: false },
+		{ type: "tool", step: 1, maxSteps: 3, tool: "run_python", target: "a.py" },
+	]);
+
+	const failEvents = [];
+	await assert.rejects(
+		runCommand(
+			process.execPath,
+			[
+				"-e",
+				[
+					'process.stderr.write(\'delta-progress: {"type":"step","step":1}\\n\');',
+					'process.stderr.write("Stopped: AUTH_FAILED\\n");',
+					"process.exit(1);",
+				].join(""),
+			],
+			undefined,
+			(ev) => failEvents.push(ev),
+		),
+		(err) => {
+			assert.equal(err.message, "Stopped: AUTH_FAILED");
+			assert.doesNotMatch(err.message, /delta-progress/);
+			return true;
+		},
+	);
+	assert.deepEqual(failEvents, [{ type: "step", step: 1 }]);
 });

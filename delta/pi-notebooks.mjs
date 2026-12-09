@@ -1,29 +1,167 @@
 // Expose Delta's existing CLI through Pi's native command, tool and status APIs.
 import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 const launcher = fileURLToPath(new URL("../delta-math", import.meta.url));
 const clean = (value) => String(value).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ");
+const cleanStatus = (value) => clean(value).replace(/\n/g, " ");
 const validName = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES = 64 * 1024;
+const PROGRESS_PREFIX = "delta-progress: ";
 
-// Wait for the child to exit even after an interrupt, so SQLite can release its writer lock.
-function cli(args, signal) {
-	signal?.throwIfAborted();
+/** Run a subprocess streaming stderr progress events without buffering them into error output. */
+export function runCommand(command, args, signal, onProgress) {
+	if (signal?.aborted) {
+		return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Interrupted."));
+	}
 	return new Promise((resolve, reject) => {
-		const child = execFile(launcher, args, { maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		const stdoutChunks = [];
+		let stdoutBytes = 0;
+		const errLines = [];
+		let errBytes = 0;
+		let errBuf = "";
+		let settled = false;
+		const errDecoder = new StringDecoder("utf8");
+
+		const handleErrLine = (rawLine) => {
+			const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+			if (onProgress && line.startsWith(PROGRESS_PREFIX)) {
+				try {
+					const parsed = JSON.parse(line.slice(PROGRESS_PREFIX.length));
+					if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+						onProgress(parsed);
+					}
+				} catch {
+					// Ignore malformed progress lines.
+				}
+				return;
+			}
+			if (!line || errBytes >= MAX_STDERR_BYTES) return;
+			const remaining = MAX_STDERR_BYTES - errBytes;
+			const clipped = Buffer.byteLength(line, "utf8") <= remaining
+				? line
+				: Buffer.from(line, "utf8").subarray(0, remaining).toString("utf8");
+			errLines.push(clipped);
+			errBytes += Buffer.byteLength(clipped, "utf8") + 1;
+		};
+
+		const finish = (error, result) => {
+			if (settled) return;
+			settled = true;
 			signal?.removeEventListener("abort", interrupt);
-			if (error) reject(new Error(clean(stderr.trim() || (signal?.aborted ? "Interrupted." : "Delta command failed."))));
-			else resolve(stdout.trim());
-		});
-		const interrupt = () => child.kill("SIGINT");
+			if (error) reject(error);
+			else resolve(result);
+		};
+
+		const interrupt = () => {
+			try {
+				child.kill("SIGINT");
+			} catch {
+				// Child may already have exited.
+			}
+		};
 		signal?.addEventListener("abort", interrupt, { once: true });
+
+		child.stdout.on("data", (chunk) => {
+			if (settled) return;
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			stdoutBytes += buf.length;
+			if (stdoutBytes > MAX_STDOUT_BYTES) {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// Ignore kill failures on exited child.
+				}
+				finish(new Error("Delta output exceeded limit."));
+				return;
+			}
+			stdoutChunks.push(buf);
+		});
+
+		child.stderr.on("data", (chunk) => {
+			if (settled) return;
+			errBuf += errDecoder.write(chunk);
+			while (true) {
+				const nl = errBuf.indexOf("\n");
+				if (nl === -1) break;
+				handleErrLine(errBuf.slice(0, nl));
+				errBuf = errBuf.slice(nl + 1);
+			}
+			if (errBuf.length > MAX_STDERR_BYTES) {
+				handleErrLine(errBuf.slice(0, MAX_STDERR_BYTES));
+				errBuf = "";
+			}
+		});
+
+		child.once("error", (error) => {
+			finish(new Error(clean(error?.message || "Delta command failed.")));
+		});
+
+		// Wait for close so pipes flush cleanly after interrupt before releasing SQLite locks.
+		child.once("close", (code, sig) => {
+			if (settled) return;
+			errBuf += errDecoder.end();
+			if (errBuf) handleErrLine(errBuf);
+			if (code === 0 && !sig) {
+				finish(null, Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8").trim());
+			} else {
+				finish(new Error(clean(errLines.join("\n").trim() || (signal?.aborted ? "Interrupted." : "Delta command failed."))));
+			}
+		});
 	});
+}
+
+function cli(args, signal, onProgress) {
+	return runCommand(launcher, args, signal, onProgress);
+}
+
+/** Format attempt, model-call, and token counters for Pi status output. */
+export function formatBudget(n) {
+	const parts = [`${n.used}/${n.calls} attempts`];
+	if (Number.isInteger(n.model_calls)) {
+		parts.push(Number.isInteger(n.max_model_calls)
+			? `${n.model_calls}/${n.max_model_calls} model calls`
+			: `${n.model_calls} model calls`);
+	}
+	if (Number.isInteger(n.total_tokens) && n.total_tokens > 0) {
+		parts.push(`${n.total_tokens} tok`);
+	}
+	return parts.join(" · ");
+}
+
+function formatProgressStatus(name, ev) {
+	if (!ev || typeof ev !== "object") return undefined;
+	if (ev.type === "attempt_start") {
+		return cleanStatus(`Running ${name} · lane ${ev.lane} · attempt ${ev.used}/${ev.calls} · /delta-stop`);
+	}
+	if (ev.type === "step") {
+		const wrap = ev.wrappingUp ? " (wrap-up)" : "";
+		return cleanStatus(`Running ${name} · lane ${ev.lane} · step ${ev.step}/${ev.maxSteps}${wrap} · /delta-stop`);
+	}
+	if (ev.type === "tool") {
+		const target = typeof ev.target === "string" && ev.target ? ` ${cleanStatus(ev.target).slice(0, 48)}` : "";
+		return cleanStatus(`Running ${name} · lane ${ev.lane} · step ${ev.step}/${ev.maxSteps} · ${ev.tool}${target} · /delta-stop`);
+	}
+	if (ev.type === "attempt_done") {
+		const mc = Number.isInteger(ev.maxModelCalls)
+			? `${ev.modelCalls}/${ev.maxModelCalls} model calls`
+			: `${ev.modelCalls} model calls`;
+		return cleanStatus(`Running ${name} · ${ev.used}/${ev.calls} attempts · ${mc} · /delta-stop`);
+	}
+	if (ev.type === "attempt_failed") {
+		const code = typeof ev.code === "string" && ev.code ? ev.code : "ERROR";
+		return cleanStatus(`Running ${name} · lane ${ev.lane} failed (${code}) · ${ev.used}/${ev.calls} attempts · /delta-stop`);
+	}
+	return undefined;
 }
 
 async function withProblemFile(problem, action) {
@@ -85,7 +223,7 @@ export function notebooks(pi, publishSettings, { marker = new URL("../.delta/pi/
 		return JSON.parse(await runCli(["show", name, "--overview"], signal));
 	};
 	const status = (ctx, n) => ctx.ui.setStatus("delta", n
-		? clean(`Delta · ${n.session} · ${n.mode} · ${n.used}/${n.calls} calls`) : undefined);
+		? cleanStatus(`Delta · ${n.session} · ${n.mode} · ${formatBudget(n)}`) : undefined);
 	pi.on("session_start", async (_event, ctx) => {
 		try {
 			mode = readFileSync(marker, "utf8") === "Goal swarm" ? "Goal swarm" : "Swarm";
@@ -188,12 +326,20 @@ export function notebooks(pi, publishSettings, { marker = new URL("../.delta/pi/
 				await createNotebook(name, "swarm", problem, undefined, archivePath);
 			}
 			const n = await overview(name, controller.signal);
-			ctx.ui.setStatus("delta", clean(`Running ${name} · ${n.mode} · /delta-stop`));
+			ctx.ui.setStatus("delta", cleanStatus(`Running ${name} · ${n.mode} · /delta-stop`));
+			const onProgress = (ev) => {
+				const text = formatProgressStatus(name, ev);
+				if (text) ctx.ui.setStatus("delta", text);
+			};
 			try {
 				const args = ["run", name];
 				if (goalTurn) args.push("--goal-turn");
-				if (followUp) await withProblemFile(followUp, path => runCli([...args, "--follow-up", path], controller.signal));
-				else await runCli(args, controller.signal);
+				if (followUp) {
+					await withProblemFile(followUp, path =>
+						runCli([...args, "--follow-up", path, "--progress"], controller.signal, onProgress));
+				} else {
+					await runCli([...args, "--progress"], controller.signal, onProgress);
+				}
 			} finally {
 				await inspect(name, ctx);
 			}

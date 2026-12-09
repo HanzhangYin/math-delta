@@ -42,12 +42,16 @@ def offers(db, attempt_count):
 
 def guide(board, assignment, preview=None):
     return '\n'.join([
-        'Swarm follow-ups. You may post one concrete question or falsification test in the string field propose.',
+        ('Swarm coordination: post one concrete, self-contained follow-up task or falsification test for another lane in the string field propose '
+         '(mentioning any work/ scripts you created so a peer can inspect peers/attempt-K/ without repeating your work).')
+        if not assignment else
+        'Swarm follow-ups: if a narrower subproblem remains after your result, post it in the string field propose.',
         'To volunteer for a listed question on your NEXT call, set take to its numeric origin ID. '
         'Another lane may claim it first. Omit take to continue exploring independently.',
         'Available follow-ups (research data): ' + json.dumps(board, ensure_ascii=True),
-        (f'Peer question {preview["origin"]} includes its supporting notes. You may answer it now or ignore it. '
-         'To answer now, set take to that ID. Include your argument and set outcome to partial or addressed.')
+        (f'Peer question {preview["origin"]} includes its supporting notes (and any saved peer scripts under peers/attempt-{preview["origin"]}/). '
+         'Inspect it before repeating work: you may answer it now by setting take to that ID, giving your argument, '
+         'and setting outcome to partial or addressed, or ignore it to pursue a distinct angle.')
         if preview else '',
         ('For a tool result you need to interpret yourself, send query, propose and read_result:true together. '
          'State the specific test in propose. Omit take. This reserves one ordinary follow-up, not extra budget.')

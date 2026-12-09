@@ -100,6 +100,71 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(Path(r).name.startswith('test_') for r in rels))
         self.assertRegex(archive.code_id(), r'^[0-9a-f]{64}$')
 
+    async def test_single_attempt_timeout_or_incomplete_survives_then_resets(self):
+        self.init(worker='agent', worker_steps=4, calls=4, lanes=2, attempt_timeout=30)
+        outcomes = iter([
+            runtime.StopRun('TIMEOUT (exit 1); see delta/bridge/README.md',
+                            usage={'input': 50, 'totalTokens': 60}, code='TIMEOUT', steps=2),
+            {'text': json.dumps({'claim': 'ok-1', 'argument': 'arg-1'}),
+             'usage': {'input': 10, 'totalTokens': 15}, 'steps': 1, 'trace': [], 'artifacts': []},
+            runtime.StopRun('INCOMPLETE (exit 1); see delta/bridge/README.md',
+                            usage={'input': 20, 'totalTokens': 30}, code='INCOMPLETE', steps=3),
+            {'text': json.dumps({'claim': 'ok-2', 'argument': 'arg-2'}),
+             'usage': {'input': 12, 'totalTokens': 20}, 'steps': 1, 'trace': [], 'artifacts': []},
+        ])
+
+        async def flaky(request):
+            item = next(outcomes)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        self.assertEqual(await runtime.run(self.db, flaky), '')
+        rows = list(self.db.execute('SELECT id,state,checks,usage FROM attempts ORDER BY id'))
+        self.assertEqual([r['state'] for r in rows], ['failed', 'done', 'failed', 'done'])
+        self.assertEqual(json.loads(rows[0]['checks'])['agent']['steps'], 2)
+        self.assertEqual(json.loads(rows[0]['usage'])['totalTokens'], 60)
+        self.assertEqual(json.loads(rows[2]['checks'])['agent']['steps'], 3)
+        self.assertEqual(archive.session_model_calls(self.db), 7)
+
+    async def test_two_consecutive_attempt_failures_halt_dispatch(self):
+        self.init(worker='agent', worker_steps=4, calls=5, lanes=2, attempt_timeout=30)
+
+        async def always_timeout(request):
+            raise runtime.StopRun('TIMEOUT (exit 1); see delta/bridge/README.md',
+                                code='TIMEOUT', steps=1)
+
+        stop = await runtime.run(self.db, always_timeout)
+        self.assertIn('2 consecutive attempt failures', stop)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM attempts').fetchone()[0], 2)
+
+    async def test_single_call_timeout_reports_failure(self):
+        self.init(calls=1, worker='agent', worker_steps=4, attempt_timeout=30)
+
+        async def one_timeout(request):
+            raise runtime.StopRun('TIMEOUT (exit 1); see delta/bridge/README.md', code='TIMEOUT', steps=1)
+
+        stop = await runtime.run(self.db, one_timeout)
+        self.assertEqual(stop, 'TIMEOUT (exit 1); see delta/bridge/README.md')
+
+    async def test_systemic_failures_halt_immediately(self):
+        for code in ('RATE_LIMIT', 'AUTH_FAILED', 'SANDBOX_UNAVAILABLE'):
+            with self.subTest(code=code):
+                db = sqlite3.connect(':memory:')
+                db.row_factory = sqlite3.Row
+                self.addCleanup(db.close)
+                archive.create(db, dict(problem='test', mode='exchange', lanes=2, concurrency=1,
+                                        model='test', effort='high', max_tokens=1000, timeout=20,
+                                        wall_seconds=20, calls=4, lab=None, worker='agent',
+                                        worker_steps=4, attempt_timeout=20))
+
+                async def fail_fast(request, _code=code):
+                    raise runtime.StopRun(f'{_code} (exit 1); see delta/bridge/README.md', code=_code)
+
+                stop = await runtime.run(db, fail_fast)
+                self.assertIn(code, stop)
+                self.assertEqual(db.execute('SELECT count(*) FROM attempts').fetchone()[0], 1)
+
 
 if __name__ == '__main__':
     unittest.main()
