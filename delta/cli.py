@@ -14,9 +14,11 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archive
+import literature
 import runtime
 import session_ledger
 import swarm
+import watch
 
 SESSIONS = runtime.ROOT / '.delta' / 'sessions'
 DEFAULTS = SESSIONS.parent / 'config' / 'defaults.json'
@@ -103,6 +105,34 @@ def parser():
     search.add_argument('--kind', choices=archive.KINDS, default=None)
     search.add_argument('--attempt', type=integer(1, 100000), default=None, help='inspect one completed attempt in detail')
     search.add_argument('--limit', type=integer(1, 10), default=6)
+    lit = sub.add_parser('literature', help='read-only preprint search over arXiv and Hexagon (hexagonmath.org)')
+    lit.add_argument('words', nargs='?', default='', help='search keywords (omit if passing --arxiv or --hexagon)')
+    lit.add_argument('--source', choices=literature.VALID_SOURCES, default='both')
+    lit.add_argument('--arxiv', dest='arxiv_id', default=None, help='inspect one arXiv paper by ID')
+    lit.add_argument('--hexagon', dest='hexagon_id', default=None, help='inspect one Hexagon preprint by ID')
+    lit.add_argument('--include-text', action='store_true', help='with --arxiv or --hexagon, include a bounded 6000-char excerpt')
+    lit.add_argument('--text-offset', type=integer(0, 500000), default=0)
+    lit.add_argument('--sort-by', choices=literature.VALID_SORT_BY, default='relevance')
+    lit.add_argument('--limit', type=integer(1, 8), default=4)
+    wt = sub.add_parser('watch', help='read-only live terminal dashboard for a local session (htop-style)')
+    wt.add_argument('session', nargs='?', default=None, type=name,
+                    help='session name (omit to watch the most recently updated session)')
+    wt.add_argument('--interval', type=float, default=2.0, help='refresh interval in seconds (0.5..30, default 2.0)')
+    wt.add_argument('--filter', choices=watch.VALID_FILTERS, default='all', help='initial attempt filter')
+    wt.add_argument('--once', action='store_true', help='render a single snapshot and exit')
+    wt.add_argument('--no-color', action='store_true', help='disable ANSI colors')
+    st = sub.add_parser('steer', help='send live steering directives, seed priority tasks, retire routes, or prune questions (works mid-run)')
+    st.add_argument('session', type=name)
+    st.add_argument('message', nargs='?', default=None, help='optional steering directive shown at highest priority to workers and Director')
+    st.add_argument('--track', default=None, help='scope directive or seeded task to one named track')
+    st.add_argument('--seed', action='append', default=[], metavar='TASK', help='inject a high-priority claimable task onto the board')
+    st.add_argument('--retire', action='append', default=[], metavar='ROUTE', help='pin a retired/closed route so lanes stop re-exploring it')
+    st.add_argument('--prune', action='append', type=integer(-100000, 100000), default=[], metavar='ORIGIN', help='close an open/unclaimed board question by origin ID')
+    st.add_argument('--recharter', action='append', default=[], metavar='TRACK:FOCUS', help='repurpose a configured track to a new focus (closes stale unclaimed worker questions on that track unless --keep-open)')
+    st.add_argument('--keep-open', action='store_true', help='with --recharter, keep existing unclaimed worker questions on that track open')
+    st.add_argument('--ttl', type=integer(1, 512), default=None, help='auto-expire this steering directive after N completed attempts')
+    st.add_argument('--director-now', action='store_true', help='trigger an immediate Director synthesis pass once active lanes finish')
+    st.add_argument('--clear', action='store_true', help='deactivate prior user steering and retired-route directives')
     group = init.add_mutually_exclusive_group(required=True)
     group.add_argument('--problem', type=Path, help='UTF-8 text file, at most 24 KiB')
     group.add_argument('--lab', type=integer(0, 2**63-1), metavar='SEED', help='checkable research instance')
@@ -114,6 +144,16 @@ def parser():
                       help='maximum tool/model steps per attempt when using --worker agent (default: 16)')
     init.add_argument('--director-every', type=integer(0, 128), default=None,
                       help='run a periodic synthesizer/pruner pass every N completed attempts in agent swarm mode (default: 16; 0 disables)')
+    init.add_argument('--track', action='append', default=[], metavar='NAME:FOCUS',
+                      help='assign lanes round-robin to isolated tracks in swarm mode (repeatable, e.g. --track A:PIT-hardness --track B:nc-rank)')
+    init.add_argument('--fresh-eyes', action='store_true',
+                      help='in swarm mode, designate one clean-slate orthogonal lane per track (sees only audited notes + closed routes)')
+    init.add_argument('--audit-horizon', type=integer(4, 128), default=None,
+                      help='in swarm mode, flag a track STAGNANT after N completions with 0 new audited results (default: 16)')
+    init.add_argument('--stagnation-stop', type=integer(0, 512), default=None,
+                      help='in swarm mode, stop early to save budget once ALL tracks exceed N completions since their last audit (0 disables)')
+    init.add_argument('--web-literature', action='store_true',
+                      help='opt in to read-only arXiv and Hexagon (hexagonmath.org) preprint search for --worker agent')
     init.add_argument('--model', default=None, help='exact Codex catalog ID without provider prefix')
     init.add_argument('--effort', default=None)
     init.add_argument('--auth', choices=['pi-readonly', 'private'], default=None,
@@ -152,6 +192,22 @@ def parser():
                            help='update maximum simultaneous model calls (must not exceed lanes)')
             s.add_argument('--director-every', type=integer(0, 128), default=None,
                            help='update periodic director synthesis cadence in agent swarm mode (0 disables)')
+            s.add_argument('--auth', choices=['pi-readonly', 'private'], default=None,
+                           help='explicitly switch the session auth source between runs (never switched automatically)')
+            web_lit = s.add_mutually_exclusive_group()
+            web_lit.add_argument('--web-literature', dest='web_literature', action='store_true', default=None,
+                                 help='enable opt-in read-only arXiv and Hexagon preprint search for --worker agent')
+            web_lit.add_argument('--no-web-literature', dest='web_literature', action='store_false',
+                                 help='disable opt-in read-only arXiv and Hexagon preprint search')
+            fe = s.add_mutually_exclusive_group()
+            fe.add_argument('--fresh-eyes', dest='fresh_eyes', action='store_true', default=None,
+                            help='enable clean-slate orthogonal fresh-eyes lanes in swarm mode')
+            fe.add_argument('--no-fresh-eyes', dest='fresh_eyes', action='store_false',
+                            help='disable fresh-eyes lanes')
+            s.add_argument('--audit-horizon', type=integer(4, 128), default=None,
+                           help='update audit-horizon stagnation threshold in swarm mode')
+            s.add_argument('--stagnation-stop', type=integer(0, 512), default=None,
+                           help='update early-stop audit-horizon threshold in swarm mode (0 disables)')
     return p
 
 
@@ -361,6 +417,39 @@ def main(argv=None):
         result = lookup(args.checkout, vars(args))
         print(json.dumps(result, indent=2))
         return int('error' in result)
+    if args.cmd == 'literature':
+        try:
+            result = literature.query(
+                words=args.words,
+                source=args.source,
+                arxiv_id=args.arxiv_id,
+                hexagon_id=args.hexagon_id,
+                include_text=args.include_text,
+                text_offset=args.text_offset,
+                sort_by=args.sort_by,
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+        return int('error' in result)
+    if args.cmd == 'watch':
+        if not (0.5 <= args.interval <= 30.0):
+            raise SystemExit('--interval must be between 0.5 and 30.0 seconds.')
+        target_session = args.session or watch.find_latest_session(SESSIONS)
+        if not target_session:
+            raise SystemExit('No local sessions found. Use init first.')
+        target_dir = SESSIONS / target_session
+        if not (target_dir / 'archive.sqlite').is_file():
+            raise SystemExit('Unknown session. Use init or list.')
+        color = False if args.no_color else None
+        try:
+            return watch.run_watch(
+                target_dir, interval=args.interval, once=args.once,
+                color=color, initial_filter=args.filter,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc))
     folder = SESSIONS / args.session
     path = folder / 'archive.sqlite'
     if args.cmd == 'init':
@@ -369,10 +458,30 @@ def main(argv=None):
         worker = args.worker or ('agent' if args.mode == 'swarm' and args.lab is None else 'text')
         if worker == 'text' and args.attempt_timeout is not None:
             raise SystemExit('--attempt-timeout requires --worker agent.')
+        if args.web_literature and worker != 'agent':
+            raise SystemExit('--web-literature requires --worker agent.')
         if args.director_every is not None and args.director_every > 0 and (args.mode != 'swarm' or worker != 'agent'):
             raise SystemExit('--director-every requires --mode swarm --worker agent.')
-        cfg = {k: v for k, v in vars(args).items() if k not in ('cmd', 'problem', 'source', 'attempt_timeout', 'max_model_calls', 'director_every')}
+        if args.track and args.mode != 'swarm':
+            raise SystemExit('--track requires --mode swarm.')
+        if (args.fresh_eyes or args.audit_horizon is not None or (args.stagnation_stop is not None and args.stagnation_stop > 0)) and args.mode != 'swarm':
+            raise SystemExit('--fresh-eyes, --audit-horizon, and --stagnation-stop require --mode swarm.')
+        try:
+            tracks = swarm.parse_track_specs(args.track)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        cfg = {k: v for k, v in vars(args).items() if k not in ('cmd', 'problem', 'source', 'attempt_timeout', 'max_model_calls', 'director_every', 'web_literature', 'track', 'fresh_eyes', 'audit_horizon', 'stagnation_stop')}
         cfg['worker'] = worker
+        if tracks:
+            cfg['tracks'] = tracks
+        if args.fresh_eyes:
+            cfg['fresh_eyes'] = True
+        if args.audit_horizon is not None:
+            cfg['audit_horizon'] = args.audit_horizon
+        if args.stagnation_stop is not None and args.stagnation_stop > 0:
+            cfg['stagnation_stop'] = args.stagnation_stop
+        if args.web_literature:
+            cfg['web_literature'] = True
         for k in ('model', 'effort', 'auth', 'calls', 'concurrency', 'exchange_every', 'worker_steps', 'timeout'):
             if getattr(args, k) is None:
                 cfg[k] = defaults[k]
@@ -405,7 +514,9 @@ def main(argv=None):
             cfg['sources'] = [snapshot(p) for p in args.source]
         except ValueError as e:
             raise SystemExit(str(e) if not isinstance(e, UnicodeError) else 'Sources must be UTF-8.')
-        cfg['lanes'] = args.lanes or (1 if args.mode == 'solo' else max(2, cfg['concurrency']))
+        cfg['lanes'] = args.lanes or (1 if args.mode == 'solo' else max(2, cfg['concurrency'], len(tracks)))
+        if tracks and cfg['lanes'] < len(tracks):
+            raise SystemExit('Number of lanes must be at least the number of configured tracks.')
         if (args.mode == 'solo' and cfg['lanes'] != 1) or cfg['concurrency'] > cfg['lanes']:
             raise SystemExit('Solo uses one lane. Concurrency must not exceed the number of lanes.')
         if args.lab is not None:
@@ -439,6 +550,71 @@ def main(argv=None):
             raise SystemExit(str(exc))
         print(json.dumps(result, indent=2, ensure_ascii=True))
         return int('error' in result)
+    if args.cmd == 'steer':
+        try:
+            recharter_specs = swarm.parse_track_specs(args.recharter)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        actions = []
+        if args.clear:
+            actions.append(dict(op='clear_directives'))
+        if args.message and args.message.strip():
+            steer_act = dict(op='steer', text=args.message.strip(), track=args.track)
+            if args.ttl is not None:
+                steer_act['ttl'] = args.ttl
+            actions.append(steer_act)
+        for route in args.retire:
+            if route.strip():
+                actions.append(dict(op='retire', text=route.strip(), track=args.track))
+        for task in args.seed:
+            if task.strip():
+                actions.append(dict(op='seed', question=task.strip(), track=args.track, priority=3))
+        for oid in args.prune:
+            actions.append(dict(op='prune', origin=oid, reason='pruned via delta-math steer'))
+        for rc in recharter_specs:
+            actions.append(dict(
+                op='recharter', track=rc['name'], focus=rc['focus'],
+                reason='user steer --recharter', prune_open=not args.keep_open,
+            ))
+        if args.director_now:
+            actions.append(dict(op='director_now'))
+        if not actions:
+            raise SystemExit('Specify a message or at least one steering flag (--seed, --retire, --prune, --recharter, --director-now, --clear).')
+        # Validate track name against session config (read-only) before enqueueing/applying.
+        with closing(session_ledger._open_readonly(path)) as ro_db:
+            ro_cfg = archive.config(ro_db)
+            if ro_cfg.get('mode') != 'swarm':
+                raise SystemExit('steer requires a swarm session.')
+            valid_tracks = swarm.track_names(ro_cfg)
+            if args.track and valid_tracks and args.track not in valid_tracks:
+                raise SystemExit(f"Unknown track {args.track!r}. Configured tracks: {', '.join(valid_tracks)}")
+            if recharter_specs:
+                if not valid_tracks:
+                    raise SystemExit('--recharter requires a swarm session configured with --track.')
+                for rc in recharter_specs:
+                    if rc['name'] not in valid_tracks:
+                        raise SystemExit(f"Unknown track {rc['name']!r}. Configured tracks: {', '.join(valid_tracks)}")
+        # If writer lock is free (session idle), apply immediately so watch/show see it at once;
+        # if a live run owns writer.lock, write lock-free to steering.jsonl for automatic pickup.
+        lock_file = (folder / 'writer.lock').open('a')
+        try:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_held = True
+            except BlockingIOError:
+                lock_held = False
+            if lock_held:
+                with closing(archive.connect(path)) as db:
+                    res = swarm.apply_steering_actions(db, actions, valid_tracks=valid_tracks or None)
+                if args.director_now:
+                    swarm.enqueue_steering(folder, [dict(op='director_now')])
+                print(json.dumps(dict(session=args.session, delivery='applied_now', **res), indent=2, ensure_ascii=True))
+            else:
+                swarm.enqueue_steering(folder, actions)
+                print(json.dumps(dict(session=args.session, delivery='queued_live', queued=len(actions), actions=actions), indent=2, ensure_ascii=True))
+        finally:
+            lock_file.close()
+        return 0
     with closing(archive.connect(path)) as db:
         if args.cmd == 'show':
             if args.overview:
@@ -467,6 +643,7 @@ def main(argv=None):
                                         total_tokens=total_tok,
                                         sources=[s['name'] for s in cfg.get('sources', [])],
                                         schubert_archive=cfg.get('schubert_archive'),
+                                        web_literature=bool(cfg.get('web_literature')),
                                         latest_synthesis=latest_syn,
                                         problem=cfg['problem'], notes=notes, questions=questions[-8:])))
                 return 0
@@ -494,8 +671,10 @@ def main(argv=None):
             if args.cmd == 'extend':
                 if (args.extra_calls == 0 and args.model_calls is None
                         and args.lanes is None and args.concurrency is None
-                        and args.director_every is None):
-                    raise SystemExit('Specify at least one attempt or tuning flag (--model-calls, --lanes, --concurrency, --director-every).')
+                        and args.director_every is None and args.auth is None
+                        and args.web_literature is None and args.fresh_eyes is None
+                        and args.audit_horizon is None and args.stagnation_stop is None):
+                    raise SystemExit('Specify at least one attempt or tuning flag (--model-calls, --lanes, --concurrency, --director-every, --auth, --web-literature, --fresh-eyes, --audit-horizon, --stagnation-stop).')
                 cfg = archive.config(db)
                 if args.model_calls is not None and cfg.get('max_model_calls') is None:
                     raise SystemExit('Session has no --max-model-calls cap to extend.')
@@ -511,6 +690,10 @@ def main(argv=None):
                     raise SystemExit('Solo uses one lane. Concurrency must not exceed the number of lanes.')
                 if args.director_every is not None and args.director_every > 0 and (cfg['mode'] != 'swarm' or cfg.get('worker') != 'agent'):
                     raise SystemExit('--director-every requires --mode swarm --worker agent.')
+                if args.web_literature is True and cfg.get('worker') != 'agent':
+                    raise SystemExit('--web-literature requires --worker agent.')
+                if (args.fresh_eyes is not None or args.audit_horizon is not None or args.stagnation_stop is not None) and cfg['mode'] != 'swarm':
+                    raise SystemExit('--fresh-eyes, --audit-horizon, and --stagnation-stop require --mode swarm.')
                 cfg['calls'] += args.extra_calls
                 if args.model_calls is not None:
                     cfg['max_model_calls'] += args.model_calls
@@ -518,14 +701,26 @@ def main(argv=None):
                 cfg['concurrency'] = new_conc
                 if args.director_every is not None:
                     cfg['director_every'] = args.director_every
+                if args.auth is not None:
+                    cfg['auth'] = args.auth
+                if args.web_literature is not None:
+                    cfg['web_literature'] = args.web_literature
+                if args.fresh_eyes is not None:
+                    cfg['fresh_eyes'] = args.fresh_eyes
+                if args.audit_horizon is not None:
+                    cfg['audit_horizon'] = args.audit_horizon
+                if args.stagnation_stop is not None:
+                    cfg['stagnation_stop'] = args.stagnation_stop
                 with db:
                     db.execute('UPDATE settings SET config=?', (archive.pack(cfg),))
                 parts = [f"Lifetime attempt budget: {cfg['calls']}"]
                 if cfg.get('max_model_calls') is not None:
                     parts.append(f"lifetime model-call budget: {cfg['max_model_calls']}")
-                parts.append(f"lanes: {cfg['lanes']}, concurrency: {cfg['concurrency']}")
+                parts.append(f"lanes: {cfg['lanes']}, concurrency: {cfg['concurrency']}, auth: {cfg.get('auth', 'pi-readonly')}")
                 if cfg['mode'] == 'swarm' and cfg.get('worker') == 'agent':
                     parts.append(f"director_every: {cfg.get('director_every', 0)}")
+                if cfg.get('web_literature'):
+                    parts.append('web_literature: on')
                 print(', '.join(parts))
                 return 0
             turn_limit = None

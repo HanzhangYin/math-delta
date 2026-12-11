@@ -30,13 +30,14 @@ def _board_counts(db):
     has_audit = 'needs_audit' in cols
     if has_audit:
         rows = [dict(r) for r in db.execute(
-            'SELECT q.origin, q.question, q.latest_result, q.needs_audit, q.audit_target, q.branch_depth, a.lane '
-            'FROM questions q JOIN attempts a ON a.id=q.origin WHERE q.closed=0 ORDER BY q.origin DESC'
+            'SELECT q.origin, q.question, q.latest_result, q.needs_audit, q.audit_target, q.branch_depth, '
+            'COALESCE(a.lane, -1) AS lane '
+            'FROM questions q LEFT JOIN attempts a ON a.id=q.origin WHERE q.closed=0 ORDER BY q.origin DESC'
         )]
     else:
         rows = [dict(r, needs_audit=0, audit_target=None, branch_depth=0) for r in db.execute(
-            'SELECT q.origin, q.question, q.latest_result, a.lane '
-            'FROM questions q JOIN attempts a ON a.id=q.origin WHERE q.closed=0 ORDER BY q.origin DESC'
+            'SELECT q.origin, q.question, q.latest_result, COALESCE(a.lane, -1) AS lane '
+            'FROM questions q LEFT JOIN attempts a ON a.id=q.origin WHERE q.closed=0 ORDER BY q.origin DESC'
         )]
     audits = [
         dict(origin=r['origin'], audit_target=r['audit_target'], lane=r['lane'], question=r['question'][:240])

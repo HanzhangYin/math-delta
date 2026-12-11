@@ -251,13 +251,13 @@ class SwarmAgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(SystemExit, 'at least one attempt'):
                 cli.main(['extend', 'cap', '0'])
             with redirect_stdout(io.StringIO()) as ext_out:
-                cli.main(['extend', 'cap', '0', '--model-calls', '3', '--lanes', '6', '--concurrency', '4', '--director-every', '20'])
+                cli.main(['extend', 'cap', '0', '--model-calls', '3', '--lanes', '6', '--concurrency', '4', '--director-every', '20', '--auth', 'private'])
             self.assertIn('model-call budget: 10', ext_out.getvalue())
-            self.assertIn('lanes: 6, concurrency: 4', ext_out.getvalue())
+            self.assertIn('lanes: 6, concurrency: 4, auth: private', ext_out.getvalue())
             self.assertIn('director_every: 20', ext_out.getvalue())
             with closing(archive.connect(db_path)) as db:
                 cfg = archive.config(db)
-                self.assertEqual((cfg['lanes'], cfg['concurrency'], cfg['director_every']), (6, 4, 20))
+                self.assertEqual((cfg['lanes'], cfg['concurrency'], cfg['director_every'], cfg['auth']), (6, 4, 20, 'private'))
             with self.assertRaisesRegex(SystemExit, 'kept or increased'):
                 cli.main(['extend', 'cap', '0', '--lanes', '2'])
             with self.assertRaisesRegex(SystemExit, 'must not exceed the number of lanes'):

@@ -492,10 +492,75 @@ test("pi-worker emits sanitized progress events and rejects invalid optional fie
 		runWorker({ ...baseRequest(checkout, peers), maxSteps: 33 }, { streamFn }),
 		{ code: "INVALID_FIELDS" },
 	);
+	await assert.rejects(
+		runWorker({ ...baseRequest(checkout, peers), webLiterature: "yes" }, { streamFn }),
+		{ code: "INVALID_FIELDS" },
+	);
 	const ok32 = await runWorker(baseRequest(checkout, peers, { maxSteps: 32 }), {
 		streamFn: (model) => assistantStream(model, [{ type: "text", text: '{"claim":"ok32"}' }], "stop"),
 	});
 	assert.equal(ok32.steps, 1);
+});
+
+test("pi-worker gates literature_search behind webLiterature:true and records trace + progress", async (t) => {
+	const { checkout, peers } = makeArchiveFixture(t);
+	let declaredOff = [];
+	await runWorker(baseRequest(checkout, peers, { maxSteps: 2 }), {
+		streamFn: (model, llmContext) => {
+			declaredOff = getCurrentTools(llmContext.messages).map((tool) => tool.name);
+			return assistantStream(model, [{ type: "text", text: '{"claim":"off"}' }], "stop");
+		},
+	});
+	assert.equal(declaredOff.includes("literature_search"), false);
+
+	const events = [];
+	const seenQueries = [];
+	let turn = 0;
+	const result = await runWorker(baseRequest(checkout, peers, { maxSteps: 5, webLiterature: true }), {
+		onProgress: (ev) => events.push(ev),
+		runLiterature: async (query) => {
+			seenQueries.push(query);
+			return JSON.stringify({ mode: "search", results: [{ source: "hexagon", id: "2612.00912v1" }] });
+		},
+		streamFn: (model, llmContext) => {
+			turn += 1;
+			if (turn === 1) {
+				const declared = getCurrentTools(llmContext.messages).map((tool) => tool.name);
+				assert.ok(declared.includes("literature_search"));
+				return assistantStream(
+					model,
+					[{ type: "toolCall", id: "tc-1", name: "literature_search", arguments: { words: "schubert", source: "both", limit: 2 } }],
+					"toolUse",
+				);
+			}
+			if (turn === 2) {
+				return assistantStream(
+					model,
+					[{ type: "toolCall", id: "tc-2", name: "literature_search", arguments: { hexagon_id: "2612.00912v1", include_text: true } }],
+					"toolUse",
+				);
+			}
+			return assistantStream(
+				model,
+				[{ type: "text", text: JSON.stringify({ claim: "Checked literature.", argument: "Saw 2612.00912v1.", next: "Verify.", used: [] }) }],
+				"stop",
+			);
+		},
+	});
+	assert.equal(result.steps, 3);
+	assert.equal(seenQueries.length, 2);
+	assert.equal(seenQueries[0].words, "schubert");
+	assert.equal(seenQueries[1].hexagon_id, "2612.00912v1");
+	assert.equal(seenQueries[1].include_text, true);
+	assert.deepEqual(
+		result.trace.map((x) => x.op),
+		["literature_search", "literature_search"],
+	);
+	const toolEvents = events.filter((e) => e.type === "tool").map((e) => [e.tool, e.target]);
+	assert.deepEqual(toolEvents, [
+		["literature_search", "schubert"],
+		["literature_search", "hex:2612.00912v1"],
+	]);
 });
 
 test("pi-worker exposes read-only session_search against real SQLite archive and reports progress", async (t) => {

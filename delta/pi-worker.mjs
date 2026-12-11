@@ -29,7 +29,7 @@ const REQUIRED_FIELDS = [
 	"schubertArchive",
 	"peerArtifactsDir",
 ];
-const OPTIONAL_FIELDS = new Set(["stepTimeoutMs", "progress", "sessionDb"]);
+const OPTIONAL_FIELDS = new Set(["stepTimeoutMs", "progress", "sessionDb", "webLiterature"]);
 
 function sanitizeText(value, maxLen) {
 	if (typeof value !== "string") return "";
@@ -59,6 +59,11 @@ function toolTarget(toolName, args) {
 				"ledger";
 			return sanitizeText(label, 40);
 		}
+		case "literature_search": {
+			if (typeof args?.hexagon_id === "string" && args.hexagon_id.trim()) return sanitizeText(`hex:${args.hexagon_id}`, 40);
+			if (typeof args?.arxiv_id === "string" && args.arxiv_id.trim()) return sanitizeText(`arxiv:${args.arxiv_id}`, 40);
+			return sanitizeText(args?.words || args?.source || "preprints", 40);
+		}
 		default:
 			return "";
 	}
@@ -67,7 +72,7 @@ function toolTarget(toolName, args) {
 const SYSTEM_PROMPT = [
 	"You are a mathematical research worker inside an isolated workspace.",
 	"Available roots: work/ (read-write scratch directory), archive/ (read-only connected Schubert archive, when attached), and peers/ (read-only artifacts from earlier attempts, when present).",
-	"Use list_files, search_files, read_file, write_file, run_python (plus session_search for earlier session findings/refutations and schubert_history when available) to inspect material and run exact computations with Python, SymPy, and mpmath.",
+	"Use list_files, search_files, read_file, write_file, run_python (plus session_search for earlier session findings/refutations, schubert_history, and literature_search for arXiv/Hexagon preprints when enabled) to inspect material and run exact computations with Python, SymPy, and mpmath.",
 	"Only Python via run_python is directly runnable; do not probe for C/C++ compilers or write .c/.cpp files (only .py, .txt, .md, .json, .csv files in work/ are saved to peers/).",
 	"Do not re-read archive/ files whose exact definitions and hashes are already captured in displayed notes or peers/ scripts; inspect peers/ artifacts and run focused Python checks early.",
 	"Verify claims numerically/symbolically before asserting them, and distinguish computed outputs from conjectures.",
@@ -123,6 +128,9 @@ function validateRequest(request, allowedModels, hasCustomModel) {
 		request.sessionDb !== null &&
 		(typeof request.sessionDb !== "string" || !request.sessionDb.trim())
 	) {
+		throw new BridgeError("INVALID_FIELDS");
+	}
+	if (Object.hasOwn(request, "webLiterature") && typeof request.webLiterature !== "boolean") {
 		throw new BridgeError("INVALID_FIELDS");
 	}
 	return request;
@@ -295,10 +303,12 @@ export async function runWorker(rawRequest, deps = {}) {
 				peerDir,
 				schubertArchive: req.schubertArchive,
 				sessionDb: sessionDbPath,
+				webLiterature: req.webLiterature === true,
 				remainingMs,
 				runPython: deps.runPython ?? runPythonInSandbox,
 				runHistory: deps.runHistory,
 				runSessionSearch: deps.runSessionSearch,
+				runLiterature: deps.runLiterature,
 				trace,
 			})
 		: [];

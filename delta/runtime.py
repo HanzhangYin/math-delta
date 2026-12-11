@@ -129,6 +129,8 @@ async def ask(request, auth, *, on_progress=None):
         }
         if request.get('sessionDb') is not None:
             payload['sessionDb'] = request['sessionDb']
+        if request.get('webLiterature') is True:
+            payload['webLiterature'] = True
         if stream_progress:
             payload['progress'] = True
         max_output = 1_000_000
@@ -278,6 +280,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
     completed_model_calls = archive.session_model_calls(db)
     reserved_steps = {}
     in_flight_previews = {}
+    in_flight_audits = set()
     until = time.monotonic() + c['wall_seconds']
     live = {}
     stop = ''
@@ -290,11 +293,27 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
     director_every = c.get('director_every', 0) if (c['mode'] == 'swarm' and is_agent) else 0
     if type(director_every) is not int or director_every < 0:
         director_every = 0
+    valid_tracks = swarm.track_names(c)
+    max_concurrent_audits = max(1, c['concurrency'] // 2) if c['concurrency'] >= 2 else 1
+    forced_director = False
     latest_syn = swarm.latest_synthesis(db) if c['mode'] == 'swarm' else None
     last_director_done = latest_syn['at_attempt'] if latest_syn else 0
     done_count = db.execute("SELECT count(*) FROM attempts WHERE state='done'").fetchone()[0]
     try:
         while live or (used < ceiling and not stop):
+            if c['mode'] == 'swarm' and session_dir:
+                steer_res = swarm.ingest_steering_inbox(db, session_dir, valid_tracks=valid_tracks or None)
+                if steer_res['applied']:
+                    if any(a.get('op') == 'recharter' for a in steer_res['applied']):
+                        c = archive.config(db)
+                        valid_tracks = swarm.track_names(c)
+                    emit_progress({
+                        'type': 'steering_applied',
+                        'count': len(steer_res['applied']),
+                        'actions': steer_res['applied'],
+                    })
+                if steer_res['trigger_director'] and is_agent:
+                    forced_director = True
             now = time.monotonic()
             remaining = until - now
             if remaining <= 0:
@@ -310,12 +329,17 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                 await asyncio.sleep(wait_sec)
                 continue
             avail_all = (max_model_calls - completed_model_calls) if max_model_calls is not None else None
-            director_due = (
+            periodic_due = (
                 director_every > 0
-                and not stop
-                and used < ceiling
                 and done_count >= director_every
                 and (done_count - last_director_done) >= director_every
+            )
+            director_due = (
+                c['mode'] == 'swarm'
+                and is_agent
+                and (periodic_due or forced_director)
+                and not stop
+                and used < ceiling
                 and (avail_all is None or avail_all >= 3)
             )
             if director_due and not live and time.monotonic() >= backoff_until:
@@ -337,6 +361,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                     schubertArchive=c.get('schubert_archive'),
                     peerArtifactsDir=str(artifacts_root) if artifacts_root and artifacts_root.is_dir() else None,
                     sessionDb=str(session_db_path) if session_db_path and session_db_path.is_file() else None,
+                    webLiterature=bool(c.get('web_literature')),
                     role='director',
                 )
                 emit_progress({
@@ -356,9 +381,14 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                     used_steps = raw_steps if (type(raw_steps) is int and raw_steps >= 0) else 1
                     latest_syn = swarm.record_synthesis(
                         db, done_count, dir_value['text'], usage=dir_value.get('usage'), steps=used_steps,
+                        valid_tracks=valid_tracks or None,
                     )
+                    if latest_syn.get('rechartered'):
+                        c = archive.config(db)
+                        valid_tracks = swarm.track_names(c)
                     completed_model_calls += used_steps
                     last_director_done = done_count
+                    forced_director = False
                     consecutive_transient_failures = 0
                     backoff_until = 0.0
                     emit_progress({
@@ -366,6 +396,9 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                         'atAttempt': done_count,
                         'steps': used_steps,
                         'pruned': len(latest_syn['pruned']),
+                        'seeded': len(latest_syn.get('seeded', [])),
+                        'rechartered': len(latest_syn.get('rechartered', [])),
+                        'retiredDirectives': len(latest_syn.get('retired_directives', [])),
                         'modelCalls': completed_model_calls,
                         'maxModelCalls': max_model_calls,
                     })
@@ -403,6 +436,12 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                     else:
                         stop = msg
                 continue
+            if c['mode'] == 'swarm' and not live and not stop:
+                stag_stop = swarm.should_stagnation_stop(db, c)
+                if stag_stop:
+                    emit_progress({'type': 'stagnation_stop', 'atAttempt': done_count, 'reason': stag_stop})
+                    stop = stag_stop
+                    break
             can_dispatch = (time.monotonic() >= backoff_until) and not director_due
             while can_dispatch and not stop and used < ceiling and len(live) < c['concurrency']:
                 avail_model_calls = (
@@ -415,17 +454,37 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                 available = set(range(c['lanes'])) - busy
                 board = assignment = preview = None
                 peer_dirs = []
+                track_info = None
+                directives = None
+                fresh_eyes = False
                 if c['mode'] == 'swarm':
                     lane, assignment = swarm.dispatch(db, available, occupied)
-                    board = swarm.offers(db, used, exclude=in_flight_previews.values(), lane=lane)
+                    track_info = swarm.lane_track(c, lane)
+                    track_name = track_info['name'] if track_info else None
+                    fresh_eyes = swarm.is_fresh_eyes_lane(c, lane)
+                    lanes_in_track = (
+                        sum(1 for i in range(c['lanes']) if (swarm.lane_track(c, i) or {}).get('name') == track_name)
+                        if track_name is not None else None
+                    )
+                    allow_audits = len(in_flight_audits) < max_concurrent_audits
+                    board = swarm.offers(
+                        db, used, exclude=in_flight_previews.values(), lane=lane,
+                        track=track_name, allow_audits=allow_audits, lanes_in_track=lanes_in_track,
+                        fresh_eyes=fresh_eyes,
+                    )
+                    directives = swarm.active_directives(db, track=track_name, current_done=done_count)
                     if not assignment:
-                        preview = next((q for q in board if q.get('needs_audit') and q.get('audit_lane') != lane), None)
-                        if preview is None:
+                        # Priority order for preview: (1) User/Director-seeded priority tasks,
+                        # (2) pending audits (if within audit cap), (3) peer follow-ups.
+                        preview = next((q for q in board if not q.get('needs_audit') and q.get('priority', 0) >= 2), None)
+                        if preview is None and allow_audits:
+                            preview = next((q for q in board if q.get('needs_audit') and q.get('audit_lane') != lane), None)
+                        if preview is None and not fresh_eyes:
                             preview = next((q for q in board if not q.get('needs_audit') and q['lane'] != lane), None)
-                        peer_dirs = swarm.peer_directions(db, lane)
+                        peer_dirs = [] if fresh_eyes else swarm.peer_directions(db, lane)
                 else:
                     lane = min(available, key=lambda i: (occupied.get(i, 0), i))
-                memory = archive.select(db, c['mode'], lane, c.get('exchange_every', 1))
+                memory = archive.select(db, c['mode'], lane, c.get('exchange_every', 1), fresh_eyes=fresh_eyes)
                 context = assignment or preview
                 if context:
                     memory = archive.include_handoff(db, memory, context)
@@ -455,6 +514,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                         schubertArchive=c.get('schubert_archive'),
                         peerArtifactsDir=str(artifacts_root) if artifacts_root and artifacts_root.is_dir() else None,
                         sessionDb=str(session_db_path) if session_db_path and session_db_path.is_file() else None,
+                        webLiterature=bool(c.get('web_literature')),
                     )
                     step_reserve = step_cap
                 else:
@@ -470,7 +530,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                 if board is not None:
                     request['prompt'] += '\n' + swarm.guide(
                         board, assignment, preview, peer_directions=peer_dirs, attempt_count=used,
-                        synthesis=latest_syn,
+                        synthesis=latest_syn, track_info=track_info, directives=directives, fresh_eyes=fresh_eyes,
                     )
                     offered = [entry['origin'] for entry in board]
                 if is_agent:
@@ -498,6 +558,8 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                 reserved_steps[task] = step_reserve
                 if preview is not None:
                     in_flight_previews[task] = preview['origin']
+                if (assignment and assignment.get('needs_audit')) or (preview and preview.get('needs_audit')):
+                    in_flight_audits.add(task)
                 used += 1
                 occupied[lane] = occupied.get(lane, 0) + 1
                 emit_progress({
@@ -521,6 +583,7 @@ async def run(db, call=None, *, turn_limit=None, on_progress=None,
                 key, lane, shown = live.pop(task)
                 reserved_steps.pop(task, None)
                 in_flight_previews.pop(task, None)
+                in_flight_audits.discard(task)
                 try:
                     value = task.result()
                     worker_result = None
